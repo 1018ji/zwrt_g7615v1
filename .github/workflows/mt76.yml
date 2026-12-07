@@ -1,0 +1,19 @@
+name: mt76
+
+on:
+  workflow_dispatch:
+    inputs:
+      cache:
+        description: Use build cache
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-g7615-v1.yml
+    with:
+      wifi_driver: mt76
+      cache: ${{ inputs.cache }}

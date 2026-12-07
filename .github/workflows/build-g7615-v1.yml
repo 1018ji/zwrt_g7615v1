@@ -1,0 +1,194 @@
+name: Build ZWRT G7615 V1
+
+on:
+  workflow_call:
+    inputs:
+      wifi_driver:
+        type: string
+        required: true
+      cache:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      ZWRT_COMMIT: 4c7ede70ee961d6922a77512deb83d6d262c13a4
+      WIFI_DRIVER: ${{ inputs.wifi_driver }}
+      # Host tools and the cross-compiler are shared by both Wi-Fi variants.
+      TOOLCHAIN_PATHS: |
+        zwrt/staging_dir/host
+        zwrt/staging_dir/toolchain-*
+        zwrt/build_dir/host
+        zwrt/build_dir/toolchain-*
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out build files
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build prerequisites
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake autopoint bc bison build-essential ca-certificates \
+            cmake cpio curl device-tree-compiler file flex gawk gettext git gperf \
+            help2man intltool libelf-dev libncurses-dev libssl-dev libtool patch \
+            perl pkg-config python3 python3-dev python3-pyelftools python3-setuptools \
+            rsync swig texinfo time unzip wget xsltproc xz-utils zlib1g-dev zstd
+          df -h .
+
+      - name: Check out ZWRT
+        uses: actions/checkout@v4
+        with:
+          repository: fxfall/ZWRT
+          ref: ${{ env.ZWRT_COMMIT }}
+          path: zwrt
+          persist-credentials: false
+
+      - name: Restore source downloads
+        id: downloads
+        if: inputs.cache
+        uses: actions/cache/restore@v4
+        with:
+          path: zwrt/dl
+          key: g7615-dl-v1-${{ env.ZWRT_COMMIT }}-${{ inputs.wifi_driver }}
+          restore-keys: g7615-dl-v1-${{ env.ZWRT_COMMIT }}-
+
+      - name: Restore host tools and toolchain
+        id: toolchain
+        if: inputs.cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.TOOLCHAIN_PATHS }}
+          key: g7615-toolchain-v1-ubuntu-24.04-${{ runner.arch }}-${{ env.ZWRT_COMMIT }}
+
+      - name: Configure G7615 V1
+        working-directory: zwrt
+        run: |
+          git apply ../patches/g7615-v1-images.patch
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+          case "$WIFI_DRIVER" in
+            mt76)
+              wifi_packages=(kmod-mt7915e kmod-mt7916-firmware wpad-openssl)
+              excluded_packages=(kmod-zte-mt7916-mtwifi)
+              ;;
+            mtwifi)
+              wifi_packages=(kmod-zte-mt7916-mtwifi)
+              excluded_packages=(kmod-mt7915e kmod-cfg80211)
+              ;;
+            *)
+              echo "::error::Unknown Wi-Fi driver: $WIFI_DRIVER"
+              exit 1
+              ;;
+          esac
+          wifi_packages+=(zte-mtwifi-support)
+
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          CONFIG_IMAGEOPT=y
+          CONFIG_VERSIONOPT=y
+          # CONFIG_VERSION_FILENAMES is not set
+          # CONFIG_VERSION_CODE_FILENAMES is not set
+          EOF
+          printf 'CONFIG_VERSION_NUMBER="25.12-SNAPSHOT-%s"\n' "$WIFI_DRIVER" >> .config
+          printf 'CONFIG_PACKAGE_%s=y\n' "${wifi_packages[@]}" >> .config
+          make defconfig
+
+          test "$(grep -E '^CONFIG_TARGET_zte_zx279133_DEVICE_.+=y$' .config)" \
+            = 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615=y'
+          grep -Fxq 'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y' .config
+          grep -Fxq 'CONFIG_TARGET_ROOTFS_SQUASHFS=y' .config
+          grep -Fxq "CONFIG_VERSION_NUMBER=\"25.12-SNAPSHOT-$WIFI_DRIVER\"" .config
+          for package in "${wifi_packages[@]}"; do
+            if ! grep -Fxq "CONFIG_PACKAGE_${package}=y" .config; then
+              echo "::error::Required package is not enabled: $package"
+              exit 1
+            fi
+          done
+          for package in "${excluded_packages[@]}"; do
+            if grep -Eq "^CONFIG_PACKAGE_${package}=[ym]$" .config; then
+              echo "::error::Conflicting package is enabled: $package"
+              exit 1
+            fi
+          done
+
+      - name: Download sources
+        working-directory: zwrt
+        run: make download -j"$(nproc)"
+
+      - name: Save source downloads
+        if: inputs.cache && steps.downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: zwrt/dl
+          key: ${{ steps.downloads.outputs.cache-primary-key }}
+
+      - name: Build host tools and toolchain
+        working-directory: zwrt
+        run: make tools/install toolchain/install -j"$(nproc)"
+
+      - name: Save host tools and toolchain
+        if: inputs.cache && steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TOOLCHAIN_PATHS }}
+          key: ${{ steps.toolchain.outputs.cache-primary-key }}
+
+      - name: Build firmware
+        working-directory: zwrt
+        run: make -j"$(nproc)"
+
+      - name: Verify and stage firmware
+        working-directory: zwrt
+        run: |
+          shopt -s nullglob
+          target=bin/targets/zte/zx279133
+          initramfs=("$target"/*-zte_g7615-initramfs.itb)
+          kernel=("$target"/*-zte_g7615-kernel.itb)
+          sysupgrade=("$target"/*-zte_g7615-squashfs-sysupgrade.bin)
+          if (( ${#initramfs[@]} != 1 || ${#kernel[@]} != 1 || ${#sysupgrade[@]} != 1 )); then
+            echo '::error::Expected one initramfs FIT, kernel FIT, and sysupgrade archive for zte_g7615'
+            exit 1
+          fi
+
+          fit_config=/configurations/conf@132SG
+          fdtget -t s "${initramfs[0]}" "$fit_config" ramdisk
+          fdtget -t s "${kernel[0]}" "$fit_config" kernel
+          if fdtget "${kernel[0]}" "$fit_config" ramdisk >/dev/null 2>&1; then
+            echo '::error::The standalone kernel FIT contains a ramdisk'
+            exit 1
+          fi
+          tar -tf "${sysupgrade[0]}" sysupgrade-zte_g7615/root
+          tar -xOf "${sysupgrade[0]}" sysupgrade-zte_g7615/kernel | cmp - "${kernel[0]}"
+
+          artifact_dir="$RUNNER_TEMP/g7615-firmware"
+          mkdir -p "$artifact_dir"
+          prefix="zwrt-g7615-v1-$WIFI_DRIVER"
+          cp "${initramfs[0]}" "$artifact_dir/$prefix-initramfs.itb"
+          cp "${kernel[0]}" "$artifact_dir/$prefix-kernel.itb"
+          cp "${sysupgrade[0]}" "$artifact_dir/$prefix-squashfs-sysupgrade.bin"
+          cd "$artifact_dir"
+          sha256sum -- *.itb *-squashfs-sysupgrade.bin > SHA256SUMS
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-g7615-v1-${{ inputs.wifi_driver }}
+          path: ${{ runner.temp }}/g7615-firmware/
+          if-no-files-found: error
