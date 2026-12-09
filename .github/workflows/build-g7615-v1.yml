@@ -73,7 +73,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: zwrt/dl
-          key: g7615-dl-v3-${{ inputs.wifi_driver }}
+          key: g7615-dl-${{ inputs.wifi_driver }}
 
       - name: Restore host tools and toolchain
         id: toolchain
@@ -81,7 +81,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.TOOLCHAIN_PATHS }}
-          key: g7615-toolchain-v3-ubuntu-24.04-${{ runner.arch }}
+          key: g7615-toolchain-ubuntu-24.04-${{ runner.arch }}
 
       - name: Configure G7615 V1
         working-directory: zwrt
@@ -145,13 +145,13 @@ jobs:
       - name: Delete old source downloads cache
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh cache delete "g7615-dl-v3-${{ inputs.wifi_driver }}" --repo "$GITHUB_REPOSITORY" || true
+        run: gh cache delete "g7615-dl-${{ inputs.wifi_driver }}" --repo "$GITHUB_REPOSITORY" || true
 
       - name: Save source downloads
         uses: actions/cache/save@v4
         with:
           path: zwrt/dl
-          key: g7615-dl-v3-${{ inputs.wifi_driver }}
+          key: g7615-dl-${{ inputs.wifi_driver }}
 
       - name: Build host tools and toolchain
         working-directory: zwrt
@@ -160,13 +160,13 @@ jobs:
       - name: Delete old host tools and toolchain cache
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh cache delete "g7615-toolchain-v3-ubuntu-24.04-${{ runner.arch }}" --repo "$GITHUB_REPOSITORY" || true
+        run: gh cache delete "g7615-toolchain-ubuntu-24.04-${{ runner.arch }}" --repo "$GITHUB_REPOSITORY" || true
 
       - name: Save host tools and toolchain
         uses: actions/cache/save@v4
         with:
           path: ${{ env.TOOLCHAIN_PATHS }}
-          key: g7615-toolchain-v3-ubuntu-24.04-${{ runner.arch }}
+          key: g7615-toolchain-ubuntu-24.04-${{ runner.arch }}
 
       - name: Build firmware
         working-directory: zwrt
