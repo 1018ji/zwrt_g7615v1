@@ -7,8 +7,9 @@ on:
         type: string
         required: true
       cache:
+        description: Restore previous caches (a new cache is always saved)
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -71,8 +72,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: zwrt/dl
-          key: g7615-dl-v2-${{ inputs.wifi_driver }}
-          restore-keys: g7615-dl-v2-
+          key: g7615-dl-v3-${{ inputs.wifi_driver }}-${{ github.run_id }}
+          restore-keys: g7615-dl-v3-
 
       - name: Restore host tools and toolchain
         id: toolchain
@@ -80,7 +81,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.TOOLCHAIN_PATHS }}
-          key: g7615-toolchain-v2-ubuntu-24.04-${{ runner.arch }}
+          key: g7615-toolchain-v3-ubuntu-24.04-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: g7615-toolchain-v3-ubuntu-24.04-${{ runner.arch }}-
 
       - name: Configure G7615 V1
         working-directory: zwrt
@@ -142,22 +144,20 @@ jobs:
         run: make download -j"$(nproc)"
 
       - name: Save source downloads
-        if: inputs.cache && steps.downloads.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: zwrt/dl
-          key: ${{ steps.downloads.outputs.cache-primary-key }}
+          key: g7615-dl-v3-${{ inputs.wifi_driver }}-${{ github.run_id }}
 
       - name: Build host tools and toolchain
         working-directory: zwrt
         run: make tools/install toolchain/install -j"$(nproc)"
 
       - name: Save host tools and toolchain
-        if: inputs.cache && steps.toolchain.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ env.TOOLCHAIN_PATHS }}
-          key: ${{ steps.toolchain.outputs.cache-primary-key }}
+          key: g7615-toolchain-v3-ubuntu-24.04-${{ runner.arch }}-${{ github.run_id }}
 
       - name: Build firmware
         working-directory: zwrt

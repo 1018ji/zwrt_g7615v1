@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       cache:
-        description: Use build cache
+        description: Restore previous caches (a new cache is always saved)
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
