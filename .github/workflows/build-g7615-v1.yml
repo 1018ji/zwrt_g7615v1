@@ -77,7 +77,6 @@ jobs:
       - name: Configure G7615 V1
         working-directory: zwrt
         run: |
-          git apply ../patches/g7615-v1-images.patch
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
@@ -162,28 +161,20 @@ jobs:
           shopt -s nullglob
           target=bin/targets/zte/zx279133
           initramfs=("$target"/*-zte_g7615-initramfs.itb)
-          kernel=("$target"/*-zte_g7615-kernel.itb)
           sysupgrade=("$target"/*-zte_g7615-squashfs-sysupgrade.bin)
-          if (( ${#initramfs[@]} != 1 || ${#kernel[@]} != 1 || ${#sysupgrade[@]} != 1 )); then
-            echo '::error::Expected one initramfs FIT, kernel FIT, and sysupgrade archive for zte_g7615'
+          if (( ${#initramfs[@]} != 1 || ${#sysupgrade[@]} != 1 )); then
+            echo '::error::Expected one initramfs FIT and sysupgrade archive for zte_g7615'
             exit 1
           fi
 
           fit_config=/configurations/conf@132SG
           fdtget -t s "${initramfs[0]}" "$fit_config" ramdisk
-          fdtget -t s "${kernel[0]}" "$fit_config" kernel
-          if fdtget "${kernel[0]}" "$fit_config" ramdisk >/dev/null 2>&1; then
-            echo '::error::The standalone kernel FIT contains a ramdisk'
-            exit 1
-          fi
           tar -tf "${sysupgrade[0]}" sysupgrade-zte_g7615/root
-          tar -xOf "${sysupgrade[0]}" sysupgrade-zte_g7615/kernel | cmp - "${kernel[0]}"
 
           artifact_dir="$RUNNER_TEMP/g7615-firmware"
           mkdir -p "$artifact_dir"
           prefix="zwrt-g7615-v1-$WIFI_DRIVER"
           cp "${initramfs[0]}" "$artifact_dir/$prefix-initramfs.itb"
-          cp "${kernel[0]}" "$artifact_dir/$prefix-kernel.itb"
           cp "${sysupgrade[0]}" "$artifact_dir/$prefix-squashfs-sysupgrade.bin"
           cd "$artifact_dir"
           sha256sum -- *.itb *-squashfs-sysupgrade.bin > SHA256SUMS
