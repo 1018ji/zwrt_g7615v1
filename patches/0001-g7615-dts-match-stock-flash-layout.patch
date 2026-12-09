@@ -1,0 +1,38 @@
+diff --git a/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g7615.dts b/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g7615.dts
+index 9066316334..a46546335d 100644
+--- a/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g7615.dts
++++ b/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g7615.dts
+@@ -248,25 +248,25 @@
+ 
+ 			partition@500000 {
+ 				label = "parameter tags";
+-				reg = <0x00500000 0x00200000>;
++				reg = <0x00500000 0x00400000>;
+ 				read-only;
+ 			};
+ 
+-			partition@700000 {
++			partition@900000 {
+ 				label = "wlan";
+-				reg = <0x00700000 0x00200000>;
++				reg = <0x00900000 0x00400000>;
+ 				read-only;
+ 			};
+ 
+-			partition@900000 {
++			partition@d00000 {
+ 				label = "usercfg";
+-				reg = <0x00900000 0x00800000>;
++				reg = <0x00d00000 0x00800000>;
+ 				read-only;
+ 			};
+ 
+-			partition@1100000 {
+-				label = "preplugin";
+-				reg = <0x01100000 0x00600000>;
++			partition@1500000 {
++				label = "dbus";
++				reg = <0x01500000 0x00200000>;
+ 				read-only;
+ 			};
+ 

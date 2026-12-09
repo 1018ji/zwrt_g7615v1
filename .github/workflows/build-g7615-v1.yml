@@ -57,6 +57,14 @@ jobs:
       - name: Record ZWRT commit
         run: echo "ZWRT_COMMIT=$(git -C zwrt rev-parse HEAD)" >> "$GITHUB_ENV"
 
+      - name: Apply G7615 V1 patches
+        run: |
+          for p in patches/*.patch; do
+            echo "Applying $p"
+            git -C zwrt apply --check "$GITHUB_WORKSPACE/$p"
+            git -C zwrt apply "$GITHUB_WORKSPACE/$p"
+          done
+
       - name: Restore source downloads
         id: downloads
         if: inputs.cache
