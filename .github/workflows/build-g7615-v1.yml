@@ -80,8 +80,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.TOOLCHAIN_PATHS }}
-          key: g7615-toolchain-v2-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('zwrt/toolchain/**', 'zwrt/tools/**', 'zwrt/include/**', 'zwrt/package/libs/toolchain/**') }}
-          restore-keys: g7615-toolchain-v2-ubuntu-24.04-${{ runner.arch }}-
+          key: g7615-toolchain-v2-ubuntu-24.04-${{ runner.arch }}
 
       - name: Configure G7615 V1
         working-directory: zwrt
