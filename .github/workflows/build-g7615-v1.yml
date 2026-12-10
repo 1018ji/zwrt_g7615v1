@@ -7,10 +7,6 @@ on:
         description: 使用旧缓存
         type: boolean
         default: false
-      flash_layout_patch:
-        description: 应用分区补丁 0001
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -21,7 +17,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
-      FLASH_LAYOUT_PATCH: ${{ inputs.flash_layout_patch }}
       TOOLCHAIN_PATHS: |
         zwrt/staging_dir/host
         zwrt/staging_dir/toolchain-*
@@ -62,10 +57,6 @@ jobs:
       - name: Apply G7615 V1 patches
         run: |
           for p in patches/*.patch; do
-            if [[ "$FLASH_LAYOUT_PATCH" != true && "$p" == *-dts-match-stock-flash-layout.patch ]]; then
-              echo "Skipping $p (flash_layout_patch=false)"
-              continue
-            fi
             echo "Applying $p"
             git -C zwrt apply --check "$GITHUB_WORKSPACE/$p"
             git -C zwrt apply "$GITHUB_WORKSPACE/$p"
