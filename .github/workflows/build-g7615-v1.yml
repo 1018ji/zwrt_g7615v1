@@ -1,11 +1,8 @@
-name: Build ZWRT G7615 V1
+name: Build ZWRT G7615 V1 (mt76)
 
 on:
-  workflow_call:
+  workflow_dispatch:
     inputs:
-      wifi_driver:
-        type: string
-        required: true
       cache:
         description: 使用旧缓存
         type: boolean
@@ -24,9 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
-      WIFI_DRIVER: ${{ inputs.wifi_driver }}
       FLASH_LAYOUT_PATCH: ${{ inputs.flash_layout_patch }}
-      # Host tools and the cross-compiler are shared by both Wi-Fi variants.
       TOOLCHAIN_PATHS: |
         zwrt/staging_dir/host
         zwrt/staging_dir/toolchain-*
@@ -82,7 +77,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: zwrt/dl
-          key: g7615-dl-${{ inputs.wifi_driver }}
+          key: g7615-dl
 
       - name: Restore host tools and toolchain
         id: toolchain
@@ -98,21 +93,7 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-          case "$WIFI_DRIVER" in
-            mt76)
-              wifi_packages=(kmod-mt7915e kmod-mt7916-firmware wpad-openssl)
-              excluded_packages=(kmod-zte-mt7916-mtwifi)
-              ;;
-            mtwifi)
-              wifi_packages=(kmod-zte-mt7916-mtwifi)
-              excluded_packages=(kmod-mt7915e kmod-cfg80211)
-              ;;
-            *)
-              echo "::error::Unknown Wi-Fi driver: $WIFI_DRIVER"
-              exit 1
-              ;;
-          esac
-          wifi_packages+=(zte-mtwifi-support)
+          wifi_packages=(kmod-mt7915e kmod-mt7916-firmware wpad-openssl zte-wlan-caldata)
 
           cat > .config <<'EOF'
           CONFIG_TARGET_zte=y
@@ -125,7 +106,7 @@ jobs:
           # CONFIG_VERSION_FILENAMES is not set
           # CONFIG_VERSION_CODE_FILENAMES is not set
           EOF
-          printf 'CONFIG_VERSION_NUMBER="25.12-SNAPSHOT-%s"\n' "$WIFI_DRIVER" >> .config
+          echo 'CONFIG_VERSION_NUMBER="25.12-SNAPSHOT-mt76"' >> .config
           printf 'CONFIG_PACKAGE_%s=y\n' "${wifi_packages[@]}" >> .config
           make defconfig
 
@@ -133,16 +114,10 @@ jobs:
             = 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615=y'
           grep -Fxq 'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y' .config
           grep -Fxq 'CONFIG_TARGET_ROOTFS_SQUASHFS=y' .config
-          grep -Fxq "CONFIG_VERSION_NUMBER=\"25.12-SNAPSHOT-$WIFI_DRIVER\"" .config
+          grep -Fxq 'CONFIG_VERSION_NUMBER="25.12-SNAPSHOT-mt76"' .config
           for package in "${wifi_packages[@]}"; do
             if ! grep -Fxq "CONFIG_PACKAGE_${package}=y" .config; then
               echo "::error::Required package is not enabled: $package"
-              exit 1
-            fi
-          done
-          for package in "${excluded_packages[@]}"; do
-            if grep -Eq "^CONFIG_PACKAGE_${package}=[ym]$" .config; then
-              echo "::error::Conflicting package is enabled: $package"
               exit 1
             fi
           done
@@ -154,13 +129,13 @@ jobs:
       - name: Delete old source downloads cache
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh cache delete "g7615-dl-${{ inputs.wifi_driver }}" --repo "$GITHUB_REPOSITORY" || true
+        run: gh cache delete "g7615-dl" --repo "$GITHUB_REPOSITORY" || true
 
       - name: Save source downloads
         uses: actions/cache/save@v4
         with:
           path: zwrt/dl
-          key: g7615-dl-${{ inputs.wifi_driver }}
+          key: g7615-dl
 
       - name: Build host tools and toolchain
         working-directory: zwrt
@@ -199,7 +174,7 @@ jobs:
 
           artifact_dir="$RUNNER_TEMP/g7615-firmware"
           mkdir -p "$artifact_dir"
-          prefix="zwrt-g7615-v1-$WIFI_DRIVER"
+          prefix="zwrt-g7615-v1-mt76"
           [[ "$FLASH_LAYOUT_PATCH" == true ]] || prefix="$prefix-nolayout"
           cp "${initramfs[0]}" "$artifact_dir/$prefix-initramfs.itb"
           cp "${sysupgrade[0]}" "$artifact_dir/$prefix-squashfs-sysupgrade.bin"
@@ -209,6 +184,6 @@ jobs:
       - name: Upload firmware
         uses: actions/upload-artifact@v4
         with:
-          name: zwrt-g7615-v1-${{ inputs.wifi_driver }}${{ inputs.flash_layout_patch && '' || '-nolayout' }}
+          name: zwrt-g7615-v1-mt76${{ inputs.flash_layout_patch && '' || '-nolayout' }}
           path: ${{ runner.temp }}/g7615-firmware/
           if-no-files-found: error
