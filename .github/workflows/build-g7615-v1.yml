@@ -7,9 +7,13 @@ on:
         type: string
         required: true
       cache:
-        description: Restore previous caches (a new cache is always saved)
+        description: 使用旧缓存
         type: boolean
         default: false
+      flash_layout_patch:
+        description: 应用分区补丁 0001
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -21,6 +25,7 @@ jobs:
     timeout-minutes: 360
     env:
       WIFI_DRIVER: ${{ inputs.wifi_driver }}
+      FLASH_LAYOUT_PATCH: ${{ inputs.flash_layout_patch }}
       # Host tools and the cross-compiler are shared by both Wi-Fi variants.
       TOOLCHAIN_PATHS: |
         zwrt/staging_dir/host
@@ -62,6 +67,10 @@ jobs:
       - name: Apply G7615 V1 patches
         run: |
           for p in patches/*.patch; do
+            if [[ "$FLASH_LAYOUT_PATCH" != true && "$p" == *-dts-match-stock-flash-layout.patch ]]; then
+              echo "Skipping $p (flash_layout_patch=false)"
+              continue
+            fi
             echo "Applying $p"
             git -C zwrt apply --check "$GITHUB_WORKSPACE/$p"
             git -C zwrt apply "$GITHUB_WORKSPACE/$p"
@@ -191,6 +200,7 @@ jobs:
           artifact_dir="$RUNNER_TEMP/g7615-firmware"
           mkdir -p "$artifact_dir"
           prefix="zwrt-g7615-v1-$WIFI_DRIVER"
+          [[ "$FLASH_LAYOUT_PATCH" == true ]] || prefix="$prefix-nolayout"
           cp "${initramfs[0]}" "$artifact_dir/$prefix-initramfs.itb"
           cp "${sysupgrade[0]}" "$artifact_dir/$prefix-squashfs-sysupgrade.bin"
           cd "$artifact_dir"
@@ -199,6 +209,6 @@ jobs:
       - name: Upload firmware
         uses: actions/upload-artifact@v4
         with:
-          name: zwrt-g7615-v1-${{ inputs.wifi_driver }}
+          name: zwrt-g7615-v1-${{ inputs.wifi_driver }}${{ inputs.flash_layout_patch && '' || '-nolayout' }}
           path: ${{ runner.temp }}/g7615-firmware/
           if-no-files-found: error

@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       cache:
-        description: Restore previous caches (a new cache is always saved)
+        description: 使用旧缓存
         type: boolean
         default: false
+      flash_layout_patch:
+        description: 应用分区补丁 0001
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -18,3 +22,4 @@ jobs:
     with:
       wifi_driver: mt76
       cache: ${{ inputs.cache }}
+      flash_layout_patch: ${{ inputs.flash_layout_patch }}
