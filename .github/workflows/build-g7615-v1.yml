@@ -174,8 +174,7 @@ jobs:
 
           artifact_dir="$RUNNER_TEMP/g7615-firmware"
           mkdir -p "$artifact_dir"
-          prefix="zwrt-g7615-v1-mt76"
-          [[ "$FLASH_LAYOUT_PATCH" == true ]] || prefix="$prefix-nolayout"
+          prefix="zwrt-g7615-v1"
           cp "${initramfs[0]}" "$artifact_dir/$prefix-initramfs.itb"
           cp "${sysupgrade[0]}" "$artifact_dir/$prefix-squashfs-sysupgrade.bin"
           cd "$artifact_dir"
@@ -184,6 +183,6 @@ jobs:
       - name: Upload firmware
         uses: actions/upload-artifact@v4
         with:
-          name: zwrt-g7615-v1-mt76${{ inputs.flash_layout_patch && '' || '-nolayout' }}
+          name: zwrt-g7615-v1
           path: ${{ runner.temp }}/g7615-firmware/
           if-no-files-found: error
