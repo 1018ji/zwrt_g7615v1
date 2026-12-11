@@ -1,4 +1,4 @@
-name: Build ZWRT G7615 V1 (mt76)
+name: Build ZWRT G7615 V1
 
 on:
   workflow_dispatch:
@@ -97,7 +97,7 @@ jobs:
           # CONFIG_VERSION_FILENAMES is not set
           # CONFIG_VERSION_CODE_FILENAMES is not set
           EOF
-          echo 'CONFIG_VERSION_NUMBER="25.12-SNAPSHOT-mt76"' >> .config
+          echo 'CONFIG_VERSION_NUMBER="25.12-SNAPSHOT"' >> .config
           printf 'CONFIG_PACKAGE_%s=y\n' "${wifi_packages[@]}" >> .config
           make defconfig
 
@@ -105,7 +105,7 @@ jobs:
             = 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615=y'
           grep -Fxq 'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y' .config
           grep -Fxq 'CONFIG_TARGET_ROOTFS_SQUASHFS=y' .config
-          grep -Fxq 'CONFIG_VERSION_NUMBER="25.12-SNAPSHOT-mt76"' .config
+          grep -Fxq 'CONFIG_VERSION_NUMBER="25.12-SNAPSHOT"' .config
           for package in "${wifi_packages[@]}"; do
             if ! grep -Fxq "CONFIG_PACKAGE_${package}=y" .config; then
               echo "::error::Required package is not enabled: $package"
