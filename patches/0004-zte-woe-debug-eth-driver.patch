@@ -1,0 +1,669 @@
+diff --git a/target/linux/zte/patches-7.3/740-zte-woe-sta-debug-log.patch b/target/linux/zte/patches-7.3/740-zte-woe-sta-debug-log.patch
+new file mode 100644
+--- /dev/null
++++ b/target/linux/zte/patches-7.3/740-zte-woe-sta-debug-log.patch
+@@ -0,0 +1,664 @@
++From: ZWRT G7615 V1 <noreply@local>
++Subject: [PATCH] net: zx279133: WiFi/WOE debug logging (zwrt-dbg), default off
++
++Instrument the WiFi offload STA/BA/vport lifecycle, the STA hardware sync
++work (a "HW ..." marker is logged right BEFORE every ZCAM/TID access so the
++last serial line identifies a hard hang), the WOE RX slab / TX ring anomaly
++paths and add a periodic + event snapshot.
++
++Runtime control (npu module, default off):
++  echo 1 > /sys/module/npu/parameters/zwrt_dbg
++  zwrt_dbg_mask / zwrt_dbg_period_ms / zwrt_dbg_slab_low
++
++Based on the tree after 428 and 435; must stay numbered after them.
++
++diff --git a/drivers/net/ethernet/zte/zx279133-dbg.h b/drivers/net/ethernet/zte/zx279133-dbg.h
++new file mode 100644
++index 0000000..3b6ba47
++--- /dev/null
+++++ b/drivers/net/ethernet/zte/zx279133-dbg.h
++@@ -0,0 +1,70 @@
+++/* SPDX-License-Identifier: GPL-2.0 */
+++/*
+++ * ZWRT G7615 V1 debug instrumentation for the ZX279133 WiFi / WOE offload.
+++ *
+++ * Everything is gated by the "zwrt_dbg" module parameter of the npu module
+++ * (default off):
+++ *   echo 1    > /sys/module/npu/parameters/zwrt_dbg
+++ *   echo 0xff > /sys/module/npu/parameters/zwrt_dbg_mask
+++ *   echo 1000 > /sys/module/npu/parameters/zwrt_dbg_period_ms
+++ *   echo 256  > /sys/module/npu/parameters/zwrt_dbg_slab_low
+++ *
+++ * Output is plain printk (synchronous on a legacy serial console), prefixed
+++ * "zwrt-dbg:".  Do not log from inside a spinlock section on purpose:
+++ * capture values, unlock, then log.
+++ */
+++#ifndef _ZX279133_DBG_H
+++#define _ZX279133_DBG_H
+++
+++#include <linux/compiler.h>
+++#include <linux/jiffies.h>
+++#include <linux/printk.h>
+++#include <linux/ratelimit.h>
+++#include <linux/smp.h>
+++#include <linux/types.h>
+++
+++#define ZDBG_STA	0x01U	/* STA / WLTBL lifecycle and work steps */
+++#define ZDBG_BA		0x02U	/* BA reorder alloc/delete/update */
+++#define ZDBG_VPORT	0x04U	/* vport bind / unbind */
+++#define ZDBG_FDB	0x08U	/* reserved (bridge FDB), unused in this patch */
+++#define ZDBG_RX		0x10U	/* RX slab / punt anomalies */
+++#define ZDBG_TX		0x20U	/* TX ring / token anomalies */
+++#define ZDBG_SNAP	0x40U	/* periodic + event snapshots */
+++#define ZDBG_HW		0x80U	/* marker logged right BEFORE a HW access */
+++#define ZDBG_ALL	0xffU
+++
+++extern bool zwrt_dbg;
+++extern unsigned int zwrt_dbg_mask;
+++extern unsigned int zwrt_dbg_slab_low;
+++
+++static inline bool zwrt_dbg_on(unsigned int cat)
+++{
+++	return unlikely(READ_ONCE(zwrt_dbg)) &&
+++	       (READ_ONCE(zwrt_dbg_mask) & cat);
+++}
+++
+++#define ZDBG(cat, fmt, ...)						\
+++	do {								\
+++		if (zwrt_dbg_on(cat))					\
+++			printk(KERN_WARNING "zwrt-dbg: " fmt		\
+++			       " [t=%lu cpu=%d]\n", ##__VA_ARGS__,	\
+++			       jiffies, (int)raw_smp_processor_id());	\
+++	} while (0)
+++
+++/* Rate limited: at most 10 lines per 5 s per call site. */
+++#define ZDBG_RL(cat, fmt, ...)						\
+++	do {								\
+++		static DEFINE_RATELIMIT_STATE(_zdbg_rs, 5 * HZ, 10);	\
+++									\
+++		if (zwrt_dbg_on(cat) && __ratelimit(&_zdbg_rs))		\
+++			printk(KERN_WARNING "zwrt-dbg: " fmt		\
+++			       " [t=%lu cpu=%d]\n", ##__VA_ARGS__,	\
+++			       jiffies, (int)raw_smp_processor_id());	\
+++	} while (0)
+++
+++/* wifi.c: WiFi/STA/BA summary, then calls zte_woe_dbg_snapshot() */
+++void zwrt_dbg_snapshot(const char *why);
+++/* woe.c: per-port RX slab / TX ring / IRQ summary, lock-free reads only */
+++void zte_woe_dbg_snapshot(const char *why);
+++
+++#endif /* _ZX279133_DBG_H */
++diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
++index 58ac668..c681ee8 100644
++--- a/drivers/net/ethernet/zte/zx279133-wifi.c
+++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
++@@ -48,6 +48,7 @@
++ #include "zx279133.h"
++ #include "zx279133-host.h"
++ #include "zx279133-wifi.h"
+++#include "zx279133-dbg.h"
++ 
++ static struct zx279133_eth __rcu *zx279133_wifi_primary_eth __read_mostly;
++ static DEFINE_MUTEX(zx279133_wifi_reg_lock);
++@@ -1495,7 +1496,17 @@ int zte_wifi_vport_register(struct net_device *dev, u8 bss_idx, u8 band_idx)
++ 	rcu_read_unlock();
++ 	if (!eth)
++ 		return -EPROBE_DEFER;
++-	return zx279133_wifi_bind_dev(eth, dev, bss_idx, band_idx, true);
+++	{
+++		int dbg_ret;
+++
+++		ZDBG(ZDBG_VPORT, "VPORT_REG> dev=%s bss=%u band=%u",
+++		     dev->name, bss_idx, band_idx);
+++		dbg_ret = zx279133_wifi_bind_dev(eth, dev, bss_idx, band_idx,
+++						 true);
+++		ZDBG(ZDBG_VPORT, "VPORT_REG dev=%s ret=%d", dev->name,
+++		     dbg_ret);
+++		return dbg_ret;
+++	}
++ }
++ EXPORT_SYMBOL_GPL(zte_wifi_vport_register);
++ 
++@@ -1508,8 +1519,10 @@ void zte_wifi_vport_unregister(struct net_device *dev)
++ 	rcu_read_lock();
++ 	eth = rcu_dereference(zx279133_wifi_primary_eth);
++ 	rcu_read_unlock();
+++	ZDBG(ZDBG_VPORT, "VPORT_UNREG> dev=%s eth=%d", dev->name, !!eth);
++ 	if (eth)
++ 		zx279133_wifi_unbind_dev(eth, dev);
+++	ZDBG(ZDBG_VPORT, "VPORT_UNREG dev=%s done", dev->name);
++ }
++ EXPORT_SYMBOL_GPL(zte_wifi_vport_unregister);
++ 
++@@ -1898,6 +1911,137 @@ static void zx279133_wifi_mul_zcam_build(u32 words[4], const u8 *mac,
++ 	bytes[6] = (r41 >> 24) & 0xffU;
++ }
++ 
+++/*
+++ * ZWRT debug: runtime switches, periodic/event snapshot.  See zx279133-dbg.h.
+++ */
+++bool zwrt_dbg;
+++unsigned int zwrt_dbg_mask = ZDBG_ALL;
+++unsigned int zwrt_dbg_slab_low = 256U;
+++static unsigned int zwrt_dbg_period_ms = 1000U;
+++
+++module_param_named(zwrt_dbg_mask, zwrt_dbg_mask, uint, 0644);
+++MODULE_PARM_DESC(zwrt_dbg_mask,
+++		 "zwrt-dbg categories: 1=sta 2=ba 4=vport 8=fdb 0x10=rx 0x20=tx 0x40=snap 0x80=hw-step");
+++module_param_named(zwrt_dbg_period_ms, zwrt_dbg_period_ms, uint, 0644);
+++MODULE_PARM_DESC(zwrt_dbg_period_ms,
+++		 "zwrt-dbg periodic snapshot period in ms, 0 = no periodic snapshot");
+++module_param_named(zwrt_dbg_slab_low, zwrt_dbg_slab_low, uint, 0644);
+++MODULE_PARM_DESC(zwrt_dbg_slab_low,
+++		 "zwrt-dbg: warn when a WOE RX slab has fewer free slots than this");
+++
+++static void zwrt_dbg_snap_work_fn(struct work_struct *work);
+++static DECLARE_DELAYED_WORK(zwrt_dbg_snap_work, zwrt_dbg_snap_work_fn);
+++
+++static int zwrt_dbg_set(const char *val, const struct kernel_param *kp)
+++{
+++	int ret = param_set_bool(val, kp);
+++
+++	if (!ret && READ_ONCE(zwrt_dbg)) {
+++		printk(KERN_WARNING
+++		       "zwrt-dbg: enabled mask=0x%x period_ms=%u slab_low=%u\n",
+++		       zwrt_dbg_mask, zwrt_dbg_period_ms, zwrt_dbg_slab_low);
+++		mod_delayed_work(system_percpu_wq, &zwrt_dbg_snap_work, 0);
+++	}
+++	return ret;
+++}
+++
+++static const struct kernel_param_ops zwrt_dbg_ops = {
+++	.set = zwrt_dbg_set,
+++	.get = param_get_bool,
+++};
+++module_param_cb(zwrt_dbg, &zwrt_dbg_ops, &zwrt_dbg, 0644);
+++MODULE_PARM_DESC(zwrt_dbg, "ZWRT WiFi/WOE debug logging (0 = off)");
+++
+++void zwrt_dbg_snapshot(const char *why)
+++{
+++	struct zx279133_eth *eth;
+++	unsigned long flags;
+++	unsigned int i;
+++	unsigned int sta_v = 0, sta_hw = 0, sta_dirty = 0, sta_b0 = 0, sta_b1 = 0;
+++	unsigned int ba_v = 0, ba_hw = 0, ba_pend = 0;
+++	bool locked = false;
+++
+++	if (!zwrt_dbg_on(ZDBG_SNAP))
+++		return;
+++
+++	rcu_read_lock();
+++	eth = rcu_dereference(zx279133_wifi_primary_eth);
+++	if (!eth) {
+++		rcu_read_unlock();
+++		ZDBG(ZDBG_SNAP, "SNAP[%s] wifi: no eth", why);
+++		zte_woe_dbg_snapshot(why);
+++		return;
+++	}
+++
+++	/* never block here: a busy lock is itself a useful data point */
+++	if (spin_trylock_irqsave(&eth->wifi_sta_lock, flags)) {
+++		locked = true;
+++		for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++) {
+++			const struct zx279133_wifi_sta_entry *s =
+++				&eth->wifi_stas[i];
+++
+++			if (s->valid) {
+++				sta_v++;
+++				if (s->band_idx & 1U)
+++					sta_b1++;
+++				else
+++					sta_b0++;
+++			}
+++			if (s->hw_programmed)
+++				sta_hw++;
+++			if (s->dirty)
+++				sta_dirty++;
+++		}
+++		for (i = 0; i < ZTE_WOE_REORDER_MAX_BAIDS; i++) {
+++			const struct zx279133_wifi_ba_entry *b =
+++				&eth->wifi_bas[i];
+++
+++			if (b->valid)
+++				ba_v++;
+++			if (b->hw_programmed)
+++				ba_hw++;
+++			if (b->setup_pending)
+++				ba_pend++;
+++		}
+++		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+++	}
+++	ZDBG(ZDBG_SNAP,
+++	     "SNAP[%s] wifi sta_lock=%s sta valid=%u (b0=%u b1=%u) hw=%u dirty=%u ba valid=%u hw=%u pend=%u roam_stale_del=%lld",
+++	     why, locked ? "ok" : "BUSY", sta_v, sta_b0, sta_b1, sta_hw,
+++	     sta_dirty, ba_v, ba_hw, ba_pend,
+++	     (long long)atomic64_read(&eth->wifi_roam_stale_del_ignored));
+++
+++	for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
+++		struct zx279133_wifi_slot *sl = &eth->wifi_slots[i];
+++
+++		if (!READ_ONCE(sl->used))
+++			continue;
+++		ZDBG(ZDBG_SNAP,
+++		     "SNAP[%s] vport=%u %s band=%u up=%d hw=%d punt=%lld tun=%lld dn_xmit=%lld dn_drop=%lld",
+++		     why, sl->vport, sl->ifname, sl->band_idx,
+++		     READ_ONCE(sl->up), READ_ONCE(sl->hw_programmed),
+++		     (long long)atomic64_read(&sl->up_punt_packets),
+++		     (long long)atomic64_read(&sl->up_tun_packets),
+++		     (long long)atomic64_read(&sl->dn_xmit_packets),
+++		     (long long)atomic64_read(&sl->dn_drop_packets));
+++	}
+++	rcu_read_unlock();
+++
+++	zte_woe_dbg_snapshot(why);
+++}
+++
+++static void zwrt_dbg_snap_work_fn(struct work_struct *work)
+++{
+++	unsigned int ms = READ_ONCE(zwrt_dbg_period_ms);
+++
+++	if (!READ_ONCE(zwrt_dbg))
+++		return;
+++	zwrt_dbg_snapshot("periodic");
+++	if (ms)
+++		mod_delayed_work(system_percpu_wq, &zwrt_dbg_snap_work,
+++				 msecs_to_jiffies(max(ms, 100U)));
+++}
+++
++ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++ {
++ 	struct zx279133_eth *eth =
++@@ -1908,10 +2052,18 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++ 	bool retry = false, sta_changed = false;
++ 	unsigned int i;
++ 
++-	if (!np)
+++	if (!np) {
+++		ZDBG(ZDBG_STA, "WORK np=NULL, nothing to do");
++ 		return;
++-	if (zte_nppt_begin(np))
+++	}
+++	ZDBG(ZDBG_STA, "WORK> enter");
+++	zwrt_dbg_snapshot("work_enter");
+++	ZDBG(ZDBG_HW, "HW nppt_begin>");
+++	if (zte_nppt_begin(np)) {
+++		ZDBG(ZDBG_STA, "WORK nppt_begin FAILED");
++ 		return;
+++	}
+++	ZDBG(ZDBG_STA, "WORK nppt_begin ok");
++ 
++ 	/*
++ 	 * Two-pass STA sync: Pass 0 deletes/evicts stale entries first so a
++@@ -1958,8 +2110,17 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++ 			}
++ 			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++ 
+++			ZDBG(ZDBG_STA,
+++			     "WORK pass=%u wcid=%u valid=%d vport=%u band=%u slot=%u mac=%pM zcam=%d mul=%d hw=%d",
+++			     pass, i, snap.valid, snap.vport, snap.band_idx,
+++			     snap.sta_slot, snap.mac, snap.zcam_valid,
+++			     snap.mul_zcam_valid, snap.hw_programmed);
+++
++ 			/* Unconditionally release transferred ZCAM slot ownership first */
++ 			if (snap.zcam_valid) {
+++				ZDBG(ZDBG_HW,
+++				     "HW zcam_release(old) wcid=%u blk=%u cell=%u addr=%u",
+++				     i, snap.zblock, snap.zcell, snap.zaddr);
++ 				(void)zte_nppt_zcam_write(np, snap.zblock, snap.zcell,
++ 							  snap.zaddr, zeros, 8);
++ 				zte_nppt_zcam_release(np, snap.zblock, snap.zcell,
++@@ -1967,6 +2128,10 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++ 				snap.zcam_valid = false;
++ 			}
++ 			if (snap.mul_zcam_valid) {
+++				ZDBG(ZDBG_HW,
+++				     "HW mul_zcam_release(old) wcid=%u blk=%u cell=%u addr=%u",
+++				     i, snap.mul_zblock, snap.mul_zcell,
+++				     snap.mul_zaddr);
++ 				(void)zte_nppt_zcam_write(np, snap.mul_zblock,
++ 							  snap.mul_zcell,
++ 							  snap.mul_zaddr, zeros, 4);
++@@ -1981,6 +2146,9 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++ 				    snap.sta_slot < ZX279133_WIFI_MAX_STA_SLOTS) {
++ 					u16 base = snap.sta_slot * 8U;
++ 
+++					ZDBG(ZDBG_HW,
+++					     "HW tid_clear wcid=%u slot=%u band=%u",
+++					     i, snap.sta_slot, snap.band_idx);
++ 					for (t = 0; t < 8U; t++)
++ 						(void)zx279133_np_wltbl_tid_write_locked(
++ 							eth, base + t, snap.band_idx,
++@@ -2014,6 +2182,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++ 			key16[3] = snap.mac[2];
++ 			key16[4] = snap.mac[1];
++ 			key16[5] = snap.mac[0];
+++			ZDBG(ZDBG_HW, "HW zcam_alloc wcid=%u mac=%pM", i, snap.mac);
++ 			ret = zte_nppt_zcam_alloc(np, key16,
++ 						  ZX279133_WLTBL_STAID_SELECTOR,
++ 						  &zb, &zc, &za);
++@@ -2034,6 +2203,9 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++ 						       snap.bss_idx,
++ 						       snap.dl_plcr_en,
++ 						       snap.dl_plcr_bucket);
+++			ZDBG(ZDBG_HW,
+++			     "HW zcam_write wcid=%u blk=%u cell=%u addr=%u", i,
+++			     zb, zc, za);
++ 			ret = zte_nppt_zcam_write(np, zb, zc, za, words, 8);
++ 			if (ret) {
++ 				zte_nppt_zcam_release(np, zb, zc, za);
++@@ -2060,6 +2232,8 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++ 					mkey16[1] = (mp >> 8) & 0xffU;
++ 					mkey16[2] = (mp >> 16) & 0xffU;
++ 					mkey16[3] = (mp >> 24) & 0xffU;
+++					ZDBG(ZDBG_HW,
+++					     "HW mul_zcam alloc+write wcid=%u", i);
++ 					if (!zte_nppt_zcam_alloc(
++ 						    np, mkey16,
++ 						    ZX279133_WLTBL_MUL_SELECTOR,
++@@ -2077,6 +2251,9 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++ 					}
++ 				}
++ 
+++				ZDBG(ZDBG_HW,
+++				     "HW tid_write(preserve BAID) wcid=%u slot=%u band=%u",
+++				     i, snap.sta_slot, snap.band_idx);
++ 				/* Preserve active BAID bindings in SDT 0x67 across STA reprograms */
++ 				for (t = 0; t < 8U; t++)
++ 					(void)zx279133_np_wltbl_tid_write_locked(
++@@ -2104,9 +2281,12 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++ 		}
++ 	}
++ 
+++	ZDBG(ZDBG_STA, "WORK STA passes done, nppt_end>");
++ 	zte_nppt_end(np);
+++	ZDBG(ZDBG_STA, "WORK nppt_end ok, datapath_lock>");
++ 
++ 	mutex_lock(&eth->datapath_lock);
+++	ZDBG(ZDBG_STA, "WORK datapath_lock ok (BA phase)");
++ 	if (eth->hardware_prepared) {
++ 		unsigned int b;
++ 
++@@ -2136,6 +2316,11 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++ 			}
++ 			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++ 
+++			ZDBG(ZDBG_BA,
+++			     "WORK BA b=%u wcid=%u vport=%u tid=%u valid=%d hw=%d pend=%d owned=%d slot=%u",
+++			     b, bsnap.wcid, bsnap.vport, bsnap.tid, bsnap.valid,
+++			     bsnap.hw_programmed, bsnap.setup_pending,
+++			     sta_owned, sta_slot);
++ 			if (!bsnap.valid) {
++ 				if (bsnap.hw_programmed) {
++ 					if (sta_owned)
++@@ -2227,12 +2412,19 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++ 		}
++ 	}
++ 	mutex_unlock(&eth->datapath_lock);
+++	ZDBG(ZDBG_STA, "WORK BA phase done, datapath_lock released");
++ 
++ 	if (sta_changed && READ_ONCE(eth->wifi_woe_hw_active)) {
+++		ZDBG(ZDBG_HW, "HW l2_fdb_sync>");
++ 		zx279133_nppt_queue_l2_fdb_sync(np);
+++		ZDBG(ZDBG_HW, "HW flow_offload_resync>");
++ 		zx279133_flow_offload_resync(eth);
+++		ZDBG(ZDBG_STA, "WORK flow_offload_resync ok");
++ 	}
++ 
+++	ZDBG(ZDBG_STA, "WORK exit changed=%d retry=%d", sta_changed, retry);
+++	zwrt_dbg_snapshot("work_exit");
+++
++ 	if (retry)
++ 		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work,
++ 				 msecs_to_jiffies(10));
++@@ -2252,6 +2444,9 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
++ 	struct zx279133_wifi_slot *vslot;
++ 	unsigned long flags;
++ 	bool need_work = false;
+++	int dbg_evict = -1;
+++	u8 dbg_evict_vport = 0, dbg_owner_vport = 0;
+++	bool dbg_stale_del = false, dbg_realloc = false;
++ 
++ 	if (wcid >= ZX279133_WIFI_MAX_WCIDS ||
++ 	    vport < ZX279133_WIFI_VPORT_BASE ||
++@@ -2266,6 +2461,8 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
++ 	}
++ 
++ 	vslot = &eth->wifi_slots[vport - ZX279133_WIFI_VPORT_BASE];
+++	ZDBG(ZDBG_STA, "STA_UPD> wcid=%u vport=%u mac=%pM valid=%d", wcid,
+++	     vport, mac, valid);
++ 	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++ 	sta = &eth->wifi_stas[wcid];
++ 	if (valid) {
++@@ -2285,6 +2482,8 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
++ 				if (j == wcid || !other->valid ||
++ 				    !ether_addr_equal(other->mac, mac))
++ 					continue;
+++				dbg_evict = (int)j;
+++				dbg_evict_vport = other->vport;
++ 				other->valid = false;
++ 				other->dirty = true;
++ 				for (b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {
++@@ -2302,6 +2501,7 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
++ 		if (sta->valid &&
++ 		    (sta->vport != vport ||
++ 		     (mac && !ether_addr_equal(sta->mac, mac)))) {
+++			dbg_realloc = true;
++ 			for (b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {
++ 				if (eth->wifi_bas[b].valid &&
++ 				    eth->wifi_bas[b].wcid == wcid) {
++@@ -2352,12 +2552,18 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
++ 				}
++ 			}
++ 		} else if (sta->valid) {
+++			dbg_stale_del = true;
+++			dbg_owner_vport = sta->vport;
++ 			atomic64_inc(&eth->wifi_roam_stale_del_ignored);
++ 		}
++ 	}
++ 	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++ 	if (need_work)
++ 		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
+++	ZDBG(ZDBG_STA,
+++	     "STA_UPD wcid=%u vport=%u valid=%d need_work=%d evicted_wcid=%d(vport %u) realloc_same_wcid=%d stale_del_ignored=%d(owner vport %u)",
+++	     wcid, vport, valid, need_work, dbg_evict, dbg_evict_vport,
+++	     dbg_realloc, dbg_stale_del, dbg_owner_vport);
++ 	rcu_read_unlock();
++ 	return 0;
++ }
++@@ -2395,6 +2601,9 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
++ 		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++ 	}
++ 
+++	ZDBG(ZDBG_BA,
+++	     "BAID_UPD> baid=%u wcid=%u vport=%u tid=%u valid=%d owned=%d slot=%u",
+++	     baid, wcid, vport, tid, valid, sta_owned, sta_slot);
++ 	mutex_lock(&eth->datapath_lock);
++ 	if (eth->hardware_prepared) {
++ 		ret = zx279133_np_wltbl_baid_update_locked(eth, baid, wcid,
++@@ -2405,6 +2614,7 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
++ 				baid, valid, true);
++ 	}
++ 	mutex_unlock(&eth->datapath_lock);
+++	ZDBG(ZDBG_BA, "BAID_UPD baid=%u ret=%d", baid, ret);
++ 	return ret;
++ }
++ EXPORT_SYMBOL_GPL(zte_wltbl_baid_update);
++@@ -2533,6 +2743,9 @@ int zte_woe_ba_alloc_and_setup(u16 wcid, u8 vport, u8 tid, u16 win_size,
++ 	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++ 	if (need_work)
++ 		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
+++	ZDBG(ZDBG_BA,
+++	     "BA_ALLOC wcid=%u vport=%u tid=%u win=%u ssn=%u -> baid=%d dual=%d",
+++	     wcid, vport, tid, eff_win, ssn, found, need_dual);
++ 	rcu_read_unlock();
++ 	return found >= 0 ? found : -ENOSPC;
++ }
++@@ -2565,6 +2778,8 @@ void zte_woe_ba_delete(u16 wcid, u8 vport, u8 tid)
++ 	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++ 	if (need_work)
++ 		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
+++	ZDBG(ZDBG_BA, "BA_DEL wcid=%u vport=%u tid=%u found=%d", wcid, vport,
+++	     tid, need_work);
++ 	rcu_read_unlock();
++ }
++ EXPORT_SYMBOL_GPL(zte_woe_ba_delete);
++diff --git a/drivers/net/ethernet/zte/zx279133-woe.c b/drivers/net/ethernet/zte/zx279133-woe.c
++index b393eb7..516aa66 100644
++--- a/drivers/net/ethernet/zte/zx279133-woe.c
+++++ b/drivers/net/ethernet/zte/zx279133-woe.c
++@@ -36,6 +36,7 @@
++ #include <linux/zte_woe.h>
++ 
++ #include "zx279133-wifi.h"
+++#include "zx279133-dbg.h"
++ 
++ /* Unified 32 MiB woe_ddr layout */
++ #define ZTE_WOE_PER_PORT_DDR_SIZE	0x00900000U /* 9 MiB per band */
++@@ -1741,6 +1742,7 @@ int zte_woe_tx_free_batch(u32 woe_id, const u16 *tokens, unsigned int count,
++ 	struct zte_woe_port_ctx *p;
++ 	unsigned long flags;
++ 	unsigned int i, freed = 0;
+++	unsigned int bad_tok = 0;
++ 
++ 	if (!zte_woe_port_valid(w, woe_id))
++ 		return -ENODEV;
++@@ -1767,8 +1769,10 @@ int zte_woe_tx_free_batch(u32 woe_id, const u16 *tokens, unsigned int count,
++ 			u32 idx, bwr, twr, bidx;
++ 
++ 			if (tok < p->token_start ||
++-			    tok >= p->token_start + p->token_count)
+++			    tok >= p->token_start + p->token_count) {
+++				bad_tok++;
++ 				continue;
+++			}
++ 			idx = tok - p->token_start;
++ 
++ 			bwr = p->buf_ring_wr + 1U;
++@@ -1844,6 +1848,11 @@ int zte_woe_tx_free_batch(u32 woe_id, const u16 *tokens, unsigned int count,
++ 	}
++ 
++ 	spin_unlock_irqrestore(&p->tx_lock, flags);
+++	if (unlikely(bad_tok))
+++		ZDBG_RL(ZDBG_TX,
+++			"TX free_batch woe=%u: %u of %u tokens OUT OF RANGE [%u..%u)",
+++			woe_id, bad_tok, count, p->token_start,
+++			p->token_start + p->token_count);
++ 	return 0;
++ }
++ EXPORT_SYMBOL_GPL(zte_woe_tx_free_batch);
++@@ -2927,6 +2936,8 @@ void *zte_woe_alloc_cpu_txd(u32 woe_id, u32 *idx, dma_addr_t *pa)
++ 	next = (cur + 1U) % ZTE_WOE_CPU_RING_DEPTH;
++ 	if (next == p->cpu_txd_rd) {
++ 		spin_unlock_irqrestore(&p->tx_lock, flags);
+++		ZDBG_RL(ZDBG_TX, "TX cpu_txd ring FULL woe=%u wr=%u rd=%u",
+++			woe_id, cur, READ_ONCE(p->cpu_txd_rd));
++ 		return NULL;
++ 	}
++ 	p->cpu_txd_wr = next;
++@@ -3437,6 +3448,14 @@ u32 zte_woe_rx_slab_pop_batch(u32 woe_id, u32 *pa_out, u32 max_count)
++ 		avail = (prod - cons) & r->mask;
++ 		if (likely(!avail)) {
++ 			atomic64_inc(&slab->empty_cnt);
+++			ZDBG_RL(ZDBG_RX,
+++				"RX slab EMPTY woe=%u pop=%lld recycle=%lld dup=%lld unknown=%lld empty=%lld",
+++				woe_id,
+++				(long long)atomic64_read(&slab->pop_cnt),
+++				(long long)atomic64_read(&slab->recycle_cnt),
+++				(long long)atomic64_read(&slab->dup_recycle_cnt),
+++				(long long)atomic64_read(&slab->unknown_pa_cnt),
+++				(long long)atomic64_read(&slab->empty_cnt));
++ 			rcu_read_unlock();
++ 			return 0;
++ 		}
++@@ -3597,9 +3616,13 @@ void zte_woe_rx_slab_recycle_batch(u32 hint_woe_id, const u32 *pas, u32 count)
++ 			misses = zte_woe_rx_slab_recycle_port_batch(
++ 				&w->ports[i], rem, misses, rem);
++ 		}
++-		if (unlikely(misses))
+++		if (unlikely(misses)) {
++ 			atomic64_add(misses,
++ 				     &w->ports[start].rx_slab.unknown_pa_cnt);
+++			ZDBG_RL(ZDBG_RX,
+++				"RX recycle_batch MISS %u of %u hint=%u first_pa=0x%08x",
+++				misses, chunk, hint_woe_id, rem[0]);
+++		}
++ 		off += chunk;
++ 	}
++ }
++@@ -3624,6 +3647,8 @@ bool zte_woe_rx_slab_recycle_any(u32 hint_woe_id, u32 pa)
++ 			return true;
++ 	}
++ 	atomic64_inc(&w->ports[start].rx_slab.unknown_pa_cnt);
+++	ZDBG_RL(ZDBG_RX, "RX recycle_any UNKNOWN pa=0x%08x hint=%u", pa,
+++		hint_woe_id);
++ 	return false;
++ }
++ EXPORT_SYMBOL_GPL(zte_woe_rx_slab_recycle_any);
++@@ -3654,6 +3679,7 @@ void *zte_woe_rx_slab_pa_to_va(u32 woe_id, u32 pa, u32 *slot_pa_out)
++ 		}
++ 	}
++ 	rcu_read_unlock();
+++	ZDBG_RL(ZDBG_RX, "RX pa_to_va FAIL woe=%u pa=0x%08x", woe_id, pa);
++ 	return NULL;
++ }
++ EXPORT_SYMBOL_GPL(zte_woe_rx_slab_pa_to_va);
++@@ -4010,3 +4036,59 @@ struct platform_driver zx279133_woe_driver = {
++ 		.of_match_table = zx279133_woe_of_match,
++ 	},
++ };
+++
+++/*
+++ * ZWRT debug snapshot.  Lock-free reads only: values may be torn, which is
+++ * fine for diagnostics and keeps this safe to call from anywhere.
+++ */
+++void zte_woe_dbg_snapshot(const char *why)
+++{
+++	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
+++	unsigned int i;
+++
+++	if (!zwrt_dbg_on(ZDBG_SNAP))
+++		return;
+++	if (!w) {
+++		ZDBG(ZDBG_SNAP, "SNAP[%s] woe: no device", why);
+++		return;
+++	}
+++
+++	for (i = 0; i < w->soc->num_ports; i++) {
+++		struct zte_woe_port_ctx *p = &w->ports[i];
+++		struct zte_woe_rx_slab *s = &p->rx_slab;
+++		u32 avail;
+++
+++		if (!READ_ONCE(p->initialized)) {
+++			ZDBG(ZDBG_SNAP, "SNAP[%s] woe%u not initialized", why, i);
+++			continue;
+++		}
+++		avail = zte_woe_rx_slab_avail(i);
+++		ZDBG(ZDBG_SNAP,
+++		     "SNAP[%s] woe%u slab act=%d avail=%u/%u%s pop=%lld rec=%lld dup=%lld unk=%lld empty=%lld",
+++		     why, i, READ_ONCE(s->active), avail, s->num_slots,
+++		     avail < READ_ONCE(zwrt_dbg_slab_low) ? " LOW" : "",
+++		     (long long)atomic64_read(&s->pop_cnt),
+++		     (long long)atomic64_read(&s->recycle_cnt),
+++		     (long long)atomic64_read(&s->dup_recycle_cnt),
+++		     (long long)atomic64_read(&s->unknown_pa_cnt),
+++		     (long long)atomic64_read(&s->empty_cnt));
+++		ZDBG(ZDBG_SNAP,
+++		     "SNAP[%s] woe%u tx cpu_txd wr/rd=%u/%u cpu_dmad wr/rd=%u/%u tx_dmad_rd=%u woe_txd_rd=%u buf_wr=%u tok_wr=%u deferred=%u",
+++		     why, i, READ_ONCE(p->cpu_txd_wr), READ_ONCE(p->cpu_txd_rd),
+++		     READ_ONCE(p->cpu_dmad_wr), READ_ONCE(p->cpu_dmad_rd),
+++		     READ_ONCE(p->tx_dmad_rd), READ_ONCE(p->woe_txd_rd),
+++		     READ_ONCE(p->buf_ring_wr), READ_ONCE(p->tok_ring_wr),
+++		     READ_ONCE(p->deferred_free_cnt));
+++		ZDBG(ZDBG_SNAP,
+++		     "SNAP[%s] woe%u irq tx=%lld rx=%lld free_batches=%lld dmad_busy=%lld heals=%lld thr=%d/%d dis=%d/%d",
+++		     why, i, (long long)atomic64_read(&p->tx_irq_count),
+++		     (long long)atomic64_read(&p->rx_irq_count),
+++		     (long long)atomic64_read(&p->tx_free_batches),
+++		     (long long)atomic64_read(&p->cpu_dmad_busy),
+++		     (long long)atomic64_read(&p->irq_storm_heals),
+++		     READ_ONCE(p->tx_irq_throttled),
+++		     READ_ONCE(p->rx_irq_throttled),
+++		     READ_ONCE(p->tx_irq_disabled),
+++		     READ_ONCE(p->rx_irq_disabled));
+++	}
+++}

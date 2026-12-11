@@ -1,0 +1,394 @@
+diff --git a/package/kernel/mt76/patches/303-zte-woe-debug-log.patch b/package/kernel/mt76/patches/303-zte-woe-debug-log.patch
+new file mode 100644
+--- /dev/null
++++ b/package/kernel/mt76/patches/303-zte-woe-debug-log.patch
+@@ -0,0 +1,389 @@
++From: ZWRT G7615 V1 <noreply@local>
++Subject: [PATCH] mt76: mt7915: ZTE WOE debug logging (zwrt-dbg), default off
++
++Log the mt76 side of the WOE offload: vif/vport, STA add/remove, BA
++start/stop/bar, SER enter/reset/exit, RX punt trap and TX ring anomalies, plus
++a per-band snapshot on STA and SER events.
++
++Runtime control (mt7915e module, default off):
++  echo 1 > /sys/module/mt7915e/parameters/zwrt_dbg
++
++Applies on top of 200-zte-mt7915-woe-0cpu-offload and 301.
++
++diff --git a/mt7915/zte_woe.c b/mt7915/zte_woe.c
++index 037b9f5..8c34d6b 100644
++--- a/mt7915/zte_woe.c
+++++ b/mt7915/zte_woe.c
++@@ -16,6 +16,7 @@
++ #include <linux/moduleparam.h>
++ #include <linux/pci.h>
++ #include <linux/percpu.h>
+++#include <linux/ratelimit.h>
++ #include <linux/skbuff.h>
++ #include <linux/swab.h>
++ #include <linux/unaligned.h>
++@@ -31,6 +32,54 @@ module_param(zte_woe_en, bool, 0644);
++ MODULE_PARM_DESC(zte_woe_en,
++ 		 "Enable ZTE ZX279132/ZX279133 0-CPU hardware WOE offload on MT7916 (default=1)");
++ 
+++/*
+++ * ZWRT debug logging (default off):
+++ *   echo 1    > /sys/module/mt7915e/parameters/zwrt_dbg
+++ *   echo 0xff > /sys/module/mt7915e/parameters/zwrt_dbg_mask
+++ * Lines are prefixed "zwrt-dbg: mt76".  The matching zx279133 (npu) side has
+++ * its own switch, see zx279133-dbg.h.
+++ */
+++#define ZDBG_STA	0x01U
+++#define ZDBG_BA		0x02U
+++#define ZDBG_VPORT	0x04U
+++#define ZDBG_SER	0x08U
+++#define ZDBG_RX		0x10U
+++#define ZDBG_TX		0x20U
+++#define ZDBG_SNAP	0x40U
+++
+++static bool zwrt_dbg;
+++static unsigned int zwrt_dbg_mask = 0xffU;
+++module_param(zwrt_dbg, bool, 0644);
+++MODULE_PARM_DESC(zwrt_dbg, "ZWRT WOE debug logging (default=0)");
+++module_param(zwrt_dbg_mask, uint, 0644);
+++MODULE_PARM_DESC(zwrt_dbg_mask,
+++		 "zwrt-dbg categories: 1=sta 2=ba 4=vport 8=ser 0x10=rx 0x20=tx 0x40=snap");
+++
+++static inline bool zwrt_dbg_on(unsigned int cat)
+++{
+++	return unlikely(READ_ONCE(zwrt_dbg)) &&
+++	       (READ_ONCE(zwrt_dbg_mask) & cat);
+++}
+++
+++#define ZDBG(cat, fmt, ...)						\
+++	do {								\
+++		if (zwrt_dbg_on(cat))					\
+++			printk(KERN_WARNING "zwrt-dbg: mt76 " fmt	\
+++			       " [t=%lu cpu=%d]\n", ##__VA_ARGS__,	\
+++			       jiffies, (int)raw_smp_processor_id());	\
+++	} while (0)
+++
+++/* at most 10 lines per 5 s per call site */
+++#define ZDBG_RL(cat, fmt, ...)						\
+++	do {								\
+++		static DEFINE_RATELIMIT_STATE(_zdbg_rs, 5 * HZ, 10);	\
+++									\
+++		if (zwrt_dbg_on(cat) && __ratelimit(&_zdbg_rs))		\
+++			printk(KERN_WARNING "zwrt-dbg: mt76 " fmt	\
+++			       " [t=%lu cpu=%d]\n", ##__VA_ARGS__,	\
+++			       jiffies, (int)raw_smp_processor_id());	\
+++	} while (0)
+++
++ #define MT7915_ZTE_WOE_CPU_TXD_MAX_LEN	128U
++ #define MT7915_ZTE_WOE_BATCH_MAX	128U
++ #define MT7915_ZTE_WOE_PUNT_Q_MAX	1024U
++@@ -318,6 +367,9 @@ static void mt7915_woe_rx_trap_cb(void *priv,
++ 			u8 lp_buf[12];
++ 
++ 			if (trap_skb->len < 13U) {
+++				ZDBG_RL(ZDBG_RX,
+++					"RX trap SHORT(lp) len=%u src_port=%u",
+++					trap_skb->len, info->source_port);
++ 				dev_kfree_skb_any(trap_skb);
++ 				return;
++ 			}
++@@ -328,6 +380,9 @@ static void mt7915_woe_rx_trap_cb(void *priv,
++ 			dw1 = get_unaligned_be32(lp_buf + 5U);
++ 		} else {
++ 			if (trap_skb->len < 12U) {
+++				ZDBG_RL(ZDBG_RX,
+++					"RX trap SHORT(origin) len=%u src_port=%u",
+++					trap_skb->len, info->source_port);
++ 				dev_kfree_skb_any(trap_skb);
++ 				return;
++ 			}
++@@ -345,6 +400,10 @@ static void mt7915_woe_rx_trap_cb(void *priv,
++ 		u32 dw1, dw2, dw3, pktoffset, pktlen;
++ 
++ 		if (trap_skb->len < 20U) {
+++			ZDBG_RL(ZDBG_RX,
+++				"RX trap SHORT(desc) len=%u src_port=%u type=0x%x",
+++				trap_skb->len, info->source_port,
+++				info->trap_type);
++ 			dev_kfree_skb_any(trap_skb);
++ 			return;
++ 		}
++@@ -360,17 +419,29 @@ static void mt7915_woe_rx_trap_cb(void *priv,
++ 	}
++ 	dev_kfree_skb_any(trap_skb);
++ 
++-	if (!buf_pa || woe_id >= ZTE_WOE_MAX_PORTS)
+++	if (!buf_pa || woe_id >= ZTE_WOE_MAX_PORTS) {
+++		ZDBG_RL(ZDBG_RX, "RX trap BAD buf_pa=0x%08x woe=%u type=0x%x",
+++			buf_pa, woe_id, info->trap_type);
++ 		return;
+++	}
++ 
++ 	va = zte_woe_rx_slab_pa_to_va(woe_id, buf_pa, &slot_pa);
++-	if (!va)
+++	if (!va) {
+++		ZDBG_RL(ZDBG_RX,
+++			"RX trap pa_to_va FAIL woe=%u buf_pa=0x%08x len=%u type=0x%x src_port=%u trap_be=%d",
+++			woe_id, buf_pa, frame_len, info->trap_type,
+++			info->source_port, ctx->trap_be);
++ 		return;
+++	}
++ 
++ 	b = &ctx->bands[woe_id];
++ 	if (!READ_ONCE(b->enabled) || !b->rx_q ||
++ 	    !frame_len || frame_len > ZTE_WOE_RX_SLAB_SLOT_SIZE ||
++ 	    skb_queue_len(&b->punt_q) >= MT7915_ZTE_WOE_PUNT_Q_MAX) {
+++		ZDBG_RL(ZDBG_RX,
+++			"RX trap DROP woe=%u enabled=%d rxq=%d len=%u punt_q=%u",
+++			woe_id, READ_ONCE(b->enabled), !!b->rx_q, frame_len,
+++			skb_queue_len(&b->punt_q));
++ 		zte_woe_rx_slab_recycle_any(woe_id, slot_pa);
++ 		if (is_origin_desc)
++ 			mt7915_woe_band_sg_reset(b);
++@@ -437,6 +508,9 @@ static void mt7915_woe_rx_trap_cb(void *priv,
++ 		skb_queue_tail(&b->punt_q, skb);
++ 		mdev = &ctx->dev->mt76;
++ 		napi_schedule(&mdev->napi[b->rx_qid]);
+++	} else {
+++		ZDBG_RL(ZDBG_RX, "RX trap skb alloc FAIL woe=%u len=%u",
+++			woe_id, frame_len);
++ 	}
++ }
++ 
++@@ -466,10 +540,18 @@ static bool mt7915_woe_op_tx_has_space(struct mt76_dev *mdev,
++ 	struct mt7915_zte_woe_ctx *ctx = mdev->woe;
++ 	struct mt7915_woe_band *b = mt7915_woe_band_by_txq(ctx, q);
++ 
+++	bool ok;
+++
++ 	if (!b)
++ 		return false;
++-	return woe_get_num_of_ept_cpu_txd(b->woe_id) > 0U &&
++-	       woe_get_num_of_ept_cpu_dmad(b->woe_id) > 0U;
+++	ok = woe_get_num_of_ept_cpu_txd(b->woe_id) > 0U &&
+++	     woe_get_num_of_ept_cpu_dmad(b->woe_id) > 0U;
+++	if (unlikely(!ok))
+++		ZDBG_RL(ZDBG_TX,
+++			"TX has_space=0 woe=%u free_txd=%u free_dmad=%u",
+++			b->woe_id, woe_get_num_of_ept_cpu_txd(b->woe_id),
+++			woe_get_num_of_ept_cpu_dmad(b->woe_id));
+++	return ok;
++ }
++ 
++ static void mt7915_woe_release_tx_token(struct mt76_dev *mdev, void *txwi)
++@@ -534,6 +616,8 @@ static int mt7915_woe_op_tx_add_buf(struct mt76_dev *mdev,
++ 	unsigned long flags;
++ 
++ 	if (!b || !txwi || !tx_info) {
+++		ZDBG_RL(ZDBG_TX, "TX add_buf BAD args b=%d txwi=%d info=%d",
+++			!!b, !!txwi, !!tx_info);
++ 		mt7915_woe_abort_txwi(mdev, txwi, t, tx_info);
++ 		return -ENODEV;
++ 	}
++@@ -551,6 +635,7 @@ static int mt7915_woe_op_tx_add_buf(struct mt76_dev *mdev,
++ 	cpu_txd = zte_woe_alloc_cpu_txd(b->woe_id, &txd_idx, &cpu_txd_pa);
++ 	if (!cpu_txd) {
++ 		spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
+++		ZDBG_RL(ZDBG_TX, "TX add_buf: no CPU_TXD woe=%u", b->woe_id);
++ 		mt7915_woe_abort_txwi(mdev, txwi, t, tx_info);
++ 		return -ENOMEM;
++ 	}
++@@ -559,6 +644,8 @@ static int mt7915_woe_op_tx_add_buf(struct mt76_dev *mdev,
++ 	if (!cpu_dmad) {
++ 		zte_woe_rollback_cpu_txd(b->woe_id, txd_idx);
++ 		spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
+++		ZDBG_RL(ZDBG_TX, "TX add_buf: no CPU_DMAD woe=%u txd_idx=%u",
+++			b->woe_id, txd_idx);
++ 		mt7915_woe_abort_txwi(mdev, txwi, t, tx_info);
++ 		return -ENOMEM;
++ 	}
++@@ -646,8 +733,13 @@ static int mt7915_woe_op_rx_fill(struct mt76_dev *mdev, struct mt76_queue *q)
++ 				got = zte_woe_rx_slab_pop_batch(b->woe_id,
++ 								pas, want);
++ 			}
++-			if (!got)
+++			if (!got) {
+++				ZDBG_RL(ZDBG_RX,
+++					"RX rx_fill: slab EMPTY woe=%u queued=%d ndesc=%d slab_avail=%u",
+++					b->woe_id, q->queued, q->ndesc,
+++					zte_woe_rx_slab_avail(b->woe_id));
++ 				break;
+++			}
++ 		}
++ 
++ 		for (i = 0; i < got; i++) {
++@@ -1374,6 +1466,44 @@ bool mt7915_zte_woe_rx_rate_cached(struct mt7915_dev *dev, u16 wcid,
++ }
++ 
++ /* mac80211 VIF / STA / BA control-plane hooks */
+++/*
+++ * ZWRT debug snapshot of the mt76 side of the WOE bands.  Lock-free reads,
+++ * values may be torn, which is fine for diagnostics.
+++ */
+++static void mt7915_zte_woe_dbg_snapshot(struct mt7915_dev *dev,
+++					const char *why)
+++{
+++	struct mt7915_zte_woe_ctx *ctx;
+++	u32 i;
+++
+++	if (!zwrt_dbg_on(ZDBG_SNAP) || !dev)
+++		return;
+++	ctx = dev->mt76.woe;
+++	if (!ctx) {
+++		ZDBG(ZDBG_SNAP, "SNAP[%s] no woe ctx", why);
+++		return;
+++	}
+++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+++		struct mt7915_woe_band *b = &ctx->bands[i];
+++
+++		if (!b->configured)
+++			continue;
+++		ZDBG(ZDBG_SNAP,
+++		     "SNAP[%s] band%u active=%d ser=%d enabled=%d slab_ready=%d rxq=%d/%d txq=%d/%d punt_q=%u cpu_dmad_pending=%d pend_wr=%u rx_ring_wr=%u tokens=%d trap_be=%d",
+++		     why, i, READ_ONCE(ctx->active),
+++		     READ_ONCE(ctx->ser_in_progress), READ_ONCE(b->enabled),
+++		     READ_ONCE(b->slab_ready),
+++		     b->rx_q ? READ_ONCE(b->rx_q->queued) : -1,
+++		     b->rx_q ? b->rx_q->ndesc : -1,
+++		     b->tx_q ? READ_ONCE(b->tx_q->queued) : -1,
+++		     b->tx_q ? b->tx_q->ndesc : -1,
+++		     skb_queue_len(&b->punt_q), READ_ONCE(b->cpu_dmad_pending),
+++		     READ_ONCE(b->pending_cpu_dmad_wr),
+++		     READ_ONCE(b->rx_ring_wr), dev->mt76.token_count,
+++		     ctx->trap_be);
+++	}
+++}
+++
++ static struct net_device *mt7915_woe_vif_ndev(struct ieee80211_vif *vif)
++ {
++ 	struct wireless_dev *wdev;
++@@ -1394,10 +1524,18 @@ void mt7915_zte_woe_vif_update(struct mt7915_dev *dev,
++ 
++ 	if (!dev || !is_mt7916(&dev->mt76) || !ndev)
++ 		return;
+++	ZDBG(ZDBG_VPORT, "VIF_UPD> ndev=%s bss=%u band=%u valid=%d",
+++	     ndev->name, bss_idx, band_idx, valid);
++ 	vport = zte_wifi_vport_register(ndev, bss_idx, band_idx);
++-	if (dev->mt76.woe && vport >= 16)
++-		zte_wltbl_bssid_update((u8)vport, bssid ? bssid : vif->addr,
++-				       band_idx, valid);
+++	ZDBG(ZDBG_VPORT, "VIF_UPD ndev=%s register -> %d", ndev->name, vport);
+++	if (dev->mt76.woe && vport >= 16) {
+++		int ret = zte_wltbl_bssid_update((u8)vport,
+++						 bssid ? bssid : vif->addr,
+++						 band_idx, valid);
+++
+++		ZDBG(ZDBG_VPORT, "VIF_UPD ndev=%s bssid_update vport=%d ret=%d",
+++		     ndev->name, vport, ret);
+++	}
++ }
++ 
++ void mt7915_zte_woe_vif_remove(struct mt7915_dev *dev,
++@@ -1408,6 +1546,7 @@ void mt7915_zte_woe_vif_remove(struct mt7915_dev *dev,
++ 
++ 	if (!dev || !is_mt7916(&dev->mt76) || !ndev)
++ 		return;
+++	ZDBG(ZDBG_VPORT, "VIF_REMOVE> ndev=%s band=%u", ndev->name, band_idx);
++ 	if (dev->mt76.woe) {
++ 		vport = zte_wifi_get_vport(ndev);
++ 		if (vport >= 16)
++@@ -1415,6 +1554,7 @@ void mt7915_zte_woe_vif_remove(struct mt7915_dev *dev,
++ 					       false);
++ 	}
++ 	zte_wifi_vport_unregister(ndev);
+++	ZDBG(ZDBG_VPORT, "VIF_REMOVE ndev=%s done", ndev->name);
++ }
++ 
++ void mt7915_zte_woe_sta_update(struct mt7915_dev *dev,
++@@ -1434,8 +1574,15 @@ void mt7915_zte_woe_sta_update(struct mt7915_dev *dev,
++ 		WRITE_ONCE(ctx->ba_start_next[wcid], 0UL);
++ 	}
++ 	vport = zte_wifi_get_vport(ndev);
++-	if (vport >= 16)
++-		zte_wltbl_sta_update(wcid, (u8)vport, addr, valid);
+++	ZDBG(ZDBG_STA, "STA_UPD> ndev=%s wcid=%u mac=%pM valid=%d vport=%d",
+++	     ndev->name, wcid, addr, valid, vport);
+++	mt7915_zte_woe_dbg_snapshot(dev, valid ? "sta_add" : "sta_del");
+++	if (vport >= 16) {
+++		int ret = zte_wltbl_sta_update(wcid, (u8)vport, addr, valid);
+++
+++		ZDBG(ZDBG_STA, "STA_UPD wcid=%u valid=%d ret=%d", wcid, valid,
+++		     ret);
+++	}
++ }
++ 
++ void mt7915_zte_woe_ba_start(struct mt7915_dev *dev,
++@@ -1448,6 +1595,8 @@ void mt7915_zte_woe_ba_start(struct mt7915_dev *dev,
++ 	if (!dev->mt76.woe || !ndev)
++ 		return;
++ 	vport = zte_wifi_get_vport(ndev);
+++	ZDBG(ZDBG_BA, "BA_START wcid=%u tid=%u buf=%u ssn=%u vport=%d", wcid,
+++	     tid, buf_size, ssn, vport);
++ 	if (vport >= 16)
++ 		zte_woe_ba_alloc_and_setup(wcid, (u8)vport, tid, buf_size,
++ 					   ssn, 0xb1U);
++@@ -1463,6 +1612,7 @@ void mt7915_zte_woe_ba_stop(struct mt7915_dev *dev,
++ 	if (!dev->mt76.woe || !ndev)
++ 		return;
++ 	vport = zte_wifi_get_vport(ndev);
+++	ZDBG(ZDBG_BA, "BA_STOP wcid=%u tid=%u vport=%d", wcid, tid, vport);
++ 	if (vport >= 16)
++ 		zte_woe_ba_delete(wcid, (u8)vport, tid);
++ }
++@@ -1482,6 +1632,8 @@ void mt7915_zte_woe_ba_bar(struct mt7915_dev *dev,
++ 	if (!ndev)
++ 		return;
++ 	vport = zte_wifi_get_vport(ndev);
+++	ZDBG_RL(ZDBG_BA, "BA_BAR wcid=%u tid=%u ssn=%u vport=%d", wcid, tid,
+++		ssn, vport);
++ 	if (vport >= 16)
++ 		zte_woe_ba_bar_ssn_update(wcid, (u8)vport, tid, ssn);
++ }
++@@ -1494,6 +1646,8 @@ void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev)
++ 
++ 	if (!ctx || !READ_ONCE(ctx->active))
++ 		return;
+++	ZDBG(ZDBG_SER, "SER_ENTER>");
+++	mt7915_zte_woe_dbg_snapshot(dev, "ser_enter");
++ 	WRITE_ONCE(ctx->ser_in_progress, true);
++ 	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++ 		u32 loop;
++@@ -1511,6 +1665,7 @@ void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev)
++ 			dev_warn(dev->mt76.dev,
++ 				 "mt7915-woe: SER idle timeout on WOE%u (tx=%u rx=%u)\n",
++ 				 i, woe_get_ser_tx_ready(i), woe_get_ser_rx_ready(i));
+++		ZDBG(ZDBG_SER, "SER_ENTER band%u idle after %u loops", i, loop);
++ 	}
++ }
++ 
++@@ -1522,6 +1677,7 @@ void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev)
++ 
++ 	if (!ctx || !READ_ONCE(ctx->active))
++ 		return;
+++	ZDBG(ZDBG_SER, "SER_RESET>");
++ 	if (ctx->pcpu_free) {
++ 		for_each_possible_cpu(cpu)
++ 			memset(per_cpu_ptr(ctx->pcpu_free, cpu), 0,
++@@ -1549,6 +1705,7 @@ void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev)
++ 			zte_woe_bind_rx_ring(i, b->rx_q->desc_dma,
++ 					     b->rx_q->ndesc,
++ 					     ZTE_WOE_RX_SLAB_SLOT_SIZE);
+++		ZDBG(ZDBG_SER, "SER_RESET band%u done", i);
++ 	}
++ }
++ 
++@@ -1560,6 +1717,7 @@ void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev)
++ 
++ 	if (!ctx || !READ_ONCE(ctx->active))
++ 		return;
+++	ZDBG(ZDBG_SER, "SER_EXIT>");
++ 	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++ 		struct mt7915_woe_band *b = &ctx->bands[i];
++ 
++@@ -1587,4 +1745,6 @@ void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev)
++ 			woe_update_rx_rd_index(b->woe_id, b->woe_id ? 2U : 0U,
++ 					       0U);
++ 	}
+++	ZDBG(ZDBG_SER, "SER_EXIT done");
+++	mt7915_zte_woe_dbg_snapshot(dev, "ser_exit");
++ }
