@@ -1,0 +1,31 @@
+#!/bin/sh /etc/rc.common
+# Debug helper baked into this debug firmware (see patches/0003..0006).
+START=99
+
+# Stream the kernel log (UDP 6666) to the wired PC so an oops/panic text is not
+# lost when the router reboots. On the PC run:  nc -u -l 6666
+# Set NETCONSOLE_TARGET to "" to disable.
+NETCONSOLE_TARGET=192.168.1.163
+NETCONSOLE_SRC=192.168.1.1
+NETCONSOLE_DEV=lan3
+
+start() {
+	# An oops must not instantly reboot the router (panic_on_oops=1, panic=3)
+	# before its text can be read; the hardware watchdog still recovers it.
+	sysctl -w kernel.panic_on_oops=0 kernel.softlockup_panic=0 >/dev/null 2>&1
+	echo "8 4 1 7" > /proc/sys/kernel/printk 2>/dev/null
+
+	[ -n "$NETCONSOLE_TARGET" ] || return 0
+	(
+		n=0
+		while [ $n -lt 60 ]; do
+			ip link show dev "$NETCONSOLE_DEV" 2>/dev/null | grep -q 'state UP' && break
+			n=$((n + 1))
+			sleep 2
+		done
+		ko=$(find /lib/modules -name netconsole.ko 2>/dev/null | head -n 1)
+		[ -n "$ko" ] || exit 0
+		rmmod netconsole 2>/dev/null
+		insmod "$ko" netconsole="@${NETCONSOLE_SRC}/${NETCONSOLE_DEV},6666@${NETCONSOLE_TARGET}/"
+	) >/dev/null 2>&1 &
+}

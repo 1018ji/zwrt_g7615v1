@@ -62,6 +62,11 @@ jobs:
             git -C zwrt apply "$GITHUB_WORKSPACE/$p"
           done
 
+      - name: Install debug overlay
+        run: |
+          mkdir -p zwrt/files
+          cp -a overlay/. zwrt/files/
+
       - name: Restore source downloads
         id: downloads
         if: inputs.cache
@@ -85,6 +90,9 @@ jobs:
           ./scripts/feeds install -a
 
           wifi_packages=(kmod-mt7915e kmod-mt7916-firmware wpad-openssl zte-wlan-caldata)
+          # Debug tooling so most questions can be answered on the router
+          # without another firmware build.
+          debug_packages=(kmod-netconsole tcpdump iperf3 strace htop)
 
           cat > .config <<'EOF'
           CONFIG_TARGET_zte=y
@@ -98,7 +106,7 @@ jobs:
           # CONFIG_VERSION_CODE_FILENAMES is not set
           EOF
           echo 'CONFIG_VERSION_NUMBER="25.12-SNAPSHOT"' >> .config
-          printf 'CONFIG_PACKAGE_%s=y\n' "${wifi_packages[@]}" >> .config
+          printf 'CONFIG_PACKAGE_%s=y\n' "${wifi_packages[@]}" "${debug_packages[@]}" >> .config
           make defconfig
 
           test "$(grep -E '^CONFIG_TARGET_zte_zx279133_DEVICE_.+=y$' .config)" \
@@ -106,6 +114,11 @@ jobs:
           grep -Fxq 'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y' .config
           grep -Fxq 'CONFIG_TARGET_ROOTFS_SQUASHFS=y' .config
           grep -Fxq 'CONFIG_VERSION_NUMBER="25.12-SNAPSHOT"' .config
+          for package in "${debug_packages[@]}"; do
+            if ! grep -Fxq "CONFIG_PACKAGE_${package}=y" .config; then
+              echo "::warning::Debug package is not enabled: $package"
+            fi
+          done
           for package in "${wifi_packages[@]}"; do
             if ! grep -Fxq "CONFIG_PACKAGE_${package}=y" .config; then
               echo "::error::Required package is not enabled: $package"
