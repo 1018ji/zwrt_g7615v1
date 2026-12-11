@@ -114,6 +114,17 @@ jobs:
           grep -Fxq 'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y' .config
           grep -Fxq 'CONFIG_TARGET_ROOTFS_SQUASHFS=y' .config
           grep -Fxq 'CONFIG_VERSION_NUMBER="25.12-SNAPSHOT"' .config
+          # UI choices: Bootstrap theme only, no CPU-frequency page.
+          for package in luci-theme-design luci-app-cpufreq luci-i18n-cpufreq-zh-cn; do
+            if grep -Fxq "CONFIG_PACKAGE_${package}=y" .config; then
+              echo "::error::Package must not be enabled: $package"
+              exit 1
+            fi
+          done
+          if ! grep -Fxq "CONFIG_PACKAGE_luci-theme-bootstrap=y" .config; then
+            echo "::error::Required package is not enabled: luci-theme-bootstrap"
+            exit 1
+          fi
           for package in "${debug_packages[@]}"; do
             if ! grep -Fxq "CONFIG_PACKAGE_${package}=y" .config; then
               echo "::warning::Debug package is not enabled: $package"
