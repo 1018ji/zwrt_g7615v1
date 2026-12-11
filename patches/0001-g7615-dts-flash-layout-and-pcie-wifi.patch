@@ -1,8 +1,8 @@
 diff --git a/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g7615.dts b/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g7615.dts
-index 9066316334..a46546335d 100644
+index b9247054be..d01dfda003 100644
 --- a/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g7615.dts
 +++ b/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g7615.dts
-@@ -248,25 +248,25 @@
+@@ -249,25 +249,25 @@
  
  			partition@500000 {
  				label = "parameter tags";
@@ -36,3 +36,47 @@ index 9066316334..a46546335d 100644
  				read-only;
  			};
  
+@@ -312,36 +312,31 @@
+ 	};
+ };
+ 
+-/*
+- * Keep PCIe RCs, MSI controllers, and WOE disabled for wired-only bring-up:
+- * cold-boot PCIe PHY/clock handoff on ZX279132 intermittently hangs the AXI
+- * bus during 15200000.pcie probe (~60% of cold boots).
+- */
+ &msi0 {
+-	status = "disabled";
++	status = "okay";
+ };
+ 
+ &pcie0 {
+-	status = "disabled";
++	status = "okay";
+ };
+ 
+ &msi1 {
+-	status = "disabled";
++	status = "okay";
+ };
+ 
+ &pcie1 {
+-	status = "disabled";
++	status = "okay";
+ };
+ 
+ &msi2 {
+-	status = "disabled";
++	status = "okay";
+ };
+ 
+ &pcie2 {
+-	status = "disabled";
++	status = "okay";
+ };
+ 
+ &woe {
+ 	memory-region = <&woe_ddr_reserved>;
+-	status = "disabled";
++	status = "okay";
+ };
