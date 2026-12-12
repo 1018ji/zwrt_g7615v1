@@ -2,7 +2,7 @@ diff --git a/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch b/target/l
 new file mode 100644
 --- /dev/null
 +++ b/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,199 @@
 +From: ZWRT G7615 V1 <noreply@local>
 +Subject: [PATCH] net: zx279133: np: dump/fix the hardware broadcast flood group (zwrt-dbg)
 +
@@ -18,7 +18,7 @@ new file mode 100644
 +index 6234695..570779d 100644
 +--- a/drivers/net/ethernet/zte/zx279133-np.c
 ++++ b/drivers/net/ethernet/zte/zx279133-np.c
-+@@ -9171,3 +9171,188 @@ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
++@@ -9171,3 +9171,183 @@ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
 + 		return zx279133_spa_indirect_write(eth, mem, word, *data);
 + 	return zx279133_spa_indirect_read(eth, mem, word, data);
 + }
@@ -121,14 +121,9 @@ new file mode 100644
 ++			ret = zx279133_spa_indirect_write(eth, i, 19, a19);
 ++			if (ret)
 ++				return ret;
-++			ret = zx279133_smmu0_read(eth,
-++				(i + ZX279133_MF_ERAM_BASE_BLOCK) << 7, row,
-++				ZX279133_SMMU0_WORDS, ZX279133_SMMU0_CMD_READ);
-++			if (ret)
-++				return ret;
-++			printk(KERN_WARNING
-++			       "zwrt-dbg: FLOODFIX MFERAM mem %u before %08x %08x %08x %08x\n",
-++			       i, row[0], row[1], row[2], row[3]);
+++			/* same layout ZWRT writes at init: {0, a17, a18, a19} */
+++			row[0] = 0;
+++			row[1] = w17;
 ++			row[2] = a18;
 ++			row[3] = a19;
 ++			ret = zx279133_mf_eram_entry_write(eth, i, row);
