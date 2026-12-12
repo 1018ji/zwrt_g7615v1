@@ -2,7 +2,7 @@ diff --git a/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch b/target/l
 new file mode 100644
 --- /dev/null
 +++ b/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,261 @@
 +From: ZWRT G7615 V1 <noreply@local>
 +Subject: [PATCH] net: zx279133: np: dump/fix the hardware broadcast flood group (zwrt-dbg)
 +
@@ -18,7 +18,7 @@ new file mode 100644
 +index 6234695..570779d 100644
 +--- a/drivers/net/ethernet/zte/zx279133-np.c
 ++++ b/drivers/net/ethernet/zte/zx279133-np.c
-+@@ -9171,3 +9171,183 @@ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
++@@ -9171,3 +9171,245 @@ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
 + 		return zx279133_spa_indirect_write(eth, mem, word, *data);
 + 	return zx279133_spa_indirect_read(eth, mem, word, data);
 + }
@@ -201,4 +201,66 @@ new file mode 100644
 ++			       i * 4, v[0], v[1], v[2], v[3]);
 ++	}
 ++	printk(KERN_WARNING "zwrt-dbg: FLOOD dump done\n");
+++}
+++
+++/*
+++ * zwrt-dbg: runtime poke of the SPA attribute words / SE ERAM blocks, so
+++ * hardware experiments do not need a firmware rebuild (see wifi.c zwrt_poke).
+++ */
+++int zx279133_np_dbg_poke(struct zx279133_eth *eth, const char *cmd)
+++{
+++	u32 a[5] = { 0 }, v[4], val;
+++	char op;
+++	int n, ret;
+++
+++	n = sscanf(cmd, "%c %x %x %x %x %x", &op, &a[0], &a[1], &a[2], &a[3],
+++		   &a[4]);
+++	if (n < 2)
+++		return -EINVAL;
+++	switch (op) {
+++	case 'g':
+++		if (n < 3)
+++			return -EINVAL;
+++		ret = zx279133_spa_indirect_read(eth, a[0], a[1], &val);
+++		if (!ret)
+++			printk(KERN_WARNING "zwrt-dbg: POKE spa[%u][%u]=%08x\n",
+++			       a[0], a[1], val);
+++		return ret;
+++	case 's':
+++		if (n < 4)
+++			return -EINVAL;
+++		ret = zx279133_spa_indirect_write(eth, a[0], a[1], a[2]);
+++		if (ret)
+++			return ret;
+++		ret = zx279133_spa_indirect_read(eth, a[0], a[1], &val);
+++		if (!ret)
+++			printk(KERN_WARNING
+++			       "zwrt-dbg: POKE spa[%u][%u] wrote %08x readback %08x\n",
+++			       a[0], a[1], a[2], val);
+++		return ret;
+++	case 'e':
+++		ret = zx279133_native_eram_io(eth, a[0], v, false);
+++		if (!ret)
+++			printk(KERN_WARNING
+++			       "zwrt-dbg: POKE eram[%u]=%08x %08x %08x %08x\n",
+++			       a[0], v[0], v[1], v[2], v[3]);
+++		return ret;
+++	case 'E':
+++		if (n < 6)
+++			return -EINVAL;
+++		v[0] = a[1];
+++		v[1] = a[2];
+++		v[2] = a[3];
+++		v[3] = a[4];
+++		ret = zx279133_native_eram_io(eth, a[0], v, true);
+++		if (ret)
+++			return ret;
+++		ret = zx279133_native_eram_io(eth, a[0], v, false);
+++		if (!ret)
+++			printk(KERN_WARNING
+++			       "zwrt-dbg: POKE eram[%u] readback %08x %08x %08x %08x\n",
+++			       a[0], v[0], v[1], v[2], v[3]);
+++		return ret;
+++	}
+++	return -EINVAL;
 ++}

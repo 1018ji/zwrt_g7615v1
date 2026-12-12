@@ -2,7 +2,7 @@ diff --git a/target/linux/zte/patches-7.3/740-zte-woe-sta-debug-log.patch b/targ
 new file mode 100644
 --- /dev/null
 +++ b/target/linux/zte/patches-7.3/740-zte-woe-sta-debug-log.patch
-@@ -0,0 +1,915 @@
+@@ -0,0 +1,961 @@
 +From: ZWRT G7615 V1 <noreply@local>
 +Subject: [PATCH] net: zx279133: WiFi/WOE debug logging (zwrt-dbg), default off
 +
@@ -325,7 +325,7 @@ new file mode 100644
 + }
 + EXPORT_SYMBOL_GPL(zte_wifi_vport_unregister);
 + 
-+@@ -1898,6 +2021,198 @@ static void zx279133_wifi_mul_zcam_build(u32 words[4], const u8 *mac,
++@@ -1898,6 +2021,244 @@ static void zx279133_wifi_mul_zcam_build(u32 words[4], const u8 *mac,
 + 	bytes[6] = (r41 >> 24) & 0xffU;
 + }
 + 
@@ -408,6 +408,52 @@ new file mode 100644
 ++module_param_cb(zwrt_flood_mask, &zwrt_flood_mask_ops, &zwrt_flood_mask, 0644);
 ++MODULE_PARM_DESC(zwrt_flood_mask,
 ++		 "zwrt-dbg experiment: HW broadcast flood group member port mask (0 = empty)");
+++
+++/*
+++ * Runtime hardware poke (no rebuild needed for experiments):
+++ *   echo "g <mem> <word>"                       SPA word read
+++ *   echo "s <mem> <word> <hex>"                 SPA word write
+++ *   echo "e <block>"                            SE ERAM 128-bit block read
+++ *   echo "E <block> <w0> <w1> <w2> <w3>"        SE ERAM block write
+++ * all numbers hex; results are printed with the "zwrt-dbg: POKE" prefix.
+++ */
+++int zx279133_np_dbg_poke(struct zx279133_eth *eth, const char *cmd);
+++static char zwrt_poke_pending[96];
+++
+++static void zwrt_poke_work_fn(struct work_struct *work)
+++{
+++	struct zx279133_eth *eth;
+++	int ret;
+++
+++	rcu_read_lock();
+++	eth = rcu_dereference(zx279133_wifi_primary_eth);
+++	rcu_read_unlock();
+++	if (!eth)
+++		return;
+++	ret = zx279133_np_dbg_poke(eth, zwrt_poke_pending);
+++	printk(KERN_WARNING "zwrt-dbg: POKE '%s' ret=%d\n", zwrt_poke_pending, ret);
+++}
+++static DECLARE_WORK(zwrt_poke_work, zwrt_poke_work_fn);
+++
+++static int zwrt_poke_set(const char *val, const struct kernel_param *kp)
+++{
+++	strscpy(zwrt_poke_pending, val, sizeof(zwrt_poke_pending));
+++	strim(zwrt_poke_pending);
+++	queue_work(system_percpu_wq, &zwrt_poke_work);
+++	return 0;
+++}
+++
+++static int zwrt_poke_get(char *buf, const struct kernel_param *kp)
+++{
+++	return scnprintf(buf, PAGE_SIZE, "%s\n", zwrt_poke_pending);
+++}
+++
+++static const struct kernel_param_ops zwrt_poke_ops = {
+++	.set = zwrt_poke_set,
+++	.get = zwrt_poke_get,
+++};
+++module_param_cb(zwrt_poke, &zwrt_poke_ops, NULL, 0644);
+++MODULE_PARM_DESC(zwrt_poke, "zwrt-dbg: hardware table poke command (see source)");
 ++
 ++static int zwrt_dbg_set(const char *val, const struct kernel_param *kp)
 ++{
