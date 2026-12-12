@@ -54,6 +54,14 @@ jobs:
       - name: Record ZWRT commit
         run: echo "ZWRT_COMMIT=$(git -C zwrt rev-parse HEAD)" >> "$GITHUB_ENV"
 
+      # A fresh checkout stamps every file "now", which is newer than the build
+      # stamps inside the restored host/toolchain cache, so make treats cached
+      # tools as stale and rebuilds them.  Backdate the sources (before the
+      # patches below, which should still trigger rebuilds of what they touch).
+      - name: Backdate ZWRT sources for cache validity
+        if: inputs.cache
+        run: find zwrt -path zwrt/.git -prune -o -exec touch -h -d '2000-01-01 00:00:00' {} +
+
       - name: Apply G7615 V1 patches
         run: |
           for p in patches/*.patch; do

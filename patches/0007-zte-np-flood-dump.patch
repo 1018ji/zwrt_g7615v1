@@ -1,0 +1,109 @@
+diff --git a/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch b/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch
+new file mode 100644
+--- /dev/null
++++ b/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch
+@@ -0,0 +1,104 @@
++From: ZWRT G7615 V1 <noreply@local>
++Subject: [PATCH] net: zx279133: np: read-only dump of the hardware flood config (zwrt-dbg)
++
++When the npu module parameter zwrt_dbg is switched on, print the per-port SPA
++words 17/18 (OEM attr 0x45/0x46, broadcast flood group) and the flood group
++table in SE ERAM SDT 3 once, to see whether the hardware broadcast flood is
++configured at all.  Read only; default off.
++
++Needs 740-zte-woe-sta-debug-log.patch (calls zx279133_np_dbg_dump_flood()) and
++must stay numbered after every patch touching zx279133-np.c (729).
++
++diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
++index 6234695..dc180c0 100644
++--- a/drivers/net/ethernet/zte/zx279133-np.c
+++++ b/drivers/net/ethernet/zte/zx279133-np.c
++@@ -9171,3 +9171,88 @@ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
++ 		return zx279133_spa_indirect_write(eth, mem, word, *data);
++ 	return zx279133_spa_indirect_read(eth, mem, word, data);
++ }
+++
+++/*
+++ * zwrt-dbg (read only): dump the hardware broadcast-flood configuration the
+++ * OEM np.ko programs via mf_port_brdcast_floodset(): per-port SPA words 17
+++ * (attr 0x45, bits 31:20 = flood group index) and 18 (attr 0x46), plus the
+++ * flood group table in SE ERAM SDT 3 (32-bit entries, OEM group_flood_set()
+++ * uses index 0x40 + type * 0x64 + group * 10).  Process context only.
+++ */
+++void zx279133_np_dbg_dump_flood(struct zx279133_eth *eth)
+++{
+++	static const u32 addrs[5] = { 10, 13, 17, 18, 19 };
+++	u32 base, sdt_base = 0, v[4];
+++	bool found = false;
+++	unsigned int i, mem;
+++
+++	if (!eth)
+++		return;
+++
+++	printk(KERN_WARNING
+++	       "zwrt-dbg: FLOOD primary_hw_port=%u multi_port=%d\n",
+++	       eth->primary_hw_port, eth->multi_port_mode);
+++	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
+++		if (eth->phys_ports[i].ndev)
+++			printk(KERN_WARNING
+++			       "zwrt-dbg: FLOOD phys_port[%u] hw_port=%u dev=%s\n",
+++			       i, eth->phys_ports[i].hw_port,
+++			       eth->phys_ports[i].ndev->name);
+++
+++	for (mem = 0; mem < 64; mem++) {
+++		u32 w[5] = { 0, 0, 0, 0, 0 };
+++		bool bad = false;
+++
+++		for (i = 0; i < ARRAY_SIZE(addrs); i++)
+++			if (zx279133_spa_indirect_read(eth, mem, addrs[i],
+++						       &w[i])) {
+++				bad = true;
+++				break;
+++			}
+++		printk(KERN_WARNING
+++		       "zwrt-dbg: SPA mem=%u a10=%08x a13=%08x a17=%08x a18=%08x a19=%08x%s\n",
+++		       mem, w[0], w[1], w[2], w[3], w[4],
+++		       bad ? " (read error)" : "");
+++	}
+++
+++	mutex_lock(&eth->np_ind_lock);
+++	base = zx279133_smmu0_eram_start(eth);
+++	for (i = 0; i < ARRAY_SIZE(zx279133_core_sdt_info); i++) {
+++		const u32 *entry = zx279133_core_sdt_info[i];
+++		u32 bits, depth, b;
+++
+++		if (entry[0] == 0x34 && !eth->zx201_tagging)
+++			continue;
+++		if (entry[1] != 1 && entry[1] != 5)
+++			continue;
+++		bits = zx279133_se_sdt_bit_len[entry[2] & 7];
+++		depth = DIV_ROUND_UP(bits * entry[3], 128);
+++		b = zx279133_smmu0_eram_alloc(eth, &base, depth);
+++		if (entry[0] == 3) {
+++			sdt_base = b;
+++			found = true;
+++			break;
+++		}
+++	}
+++	if (!found) {
+++		mutex_unlock(&eth->np_ind_lock);
+++		printk(KERN_WARNING "zwrt-dbg: FLOOD sdt3 base not found\n");
+++		return;
+++	}
+++	printk(KERN_WARNING "zwrt-dbg: FLOOD sdt3 eram block base=%u\n",
+++	       sdt_base);
+++	/* entries 0x40..0x17f, 4 x 32-bit entries per 128-bit block */
+++	for (i = 0x40 / 4; i < 0x180 / 4; i++) {
+++		if (zx279133_native_eram_io(eth, sdt_base + i, v, false)) {
+++			printk(KERN_WARNING
+++			       "zwrt-dbg: FLOOD sdt3 blk %u read error\n", i);
+++			break;
+++		}
+++		if (v[0] || v[1] || v[2] || v[3])
+++			printk(KERN_WARNING
+++			       "zwrt-dbg: FLOODTBL idx=0x%x: %08x %08x %08x %08x\n",
+++			       i * 4, v[0], v[1], v[2], v[3]);
+++	}
+++	mutex_unlock(&eth->np_ind_lock);
+++	printk(KERN_WARNING "zwrt-dbg: FLOOD dump done\n");
+++}
