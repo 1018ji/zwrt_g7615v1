@@ -2,7 +2,7 @@ diff --git a/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch b/target/l
 new file mode 100644
 --- /dev/null
 +++ b/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,204 @@
 +From: ZWRT G7615 V1 <noreply@local>
 +Subject: [PATCH] net: zx279133: np: dump/fix the hardware broadcast flood group (zwrt-dbg)
 +
@@ -18,7 +18,7 @@ new file mode 100644
 +index 6234695..570779d 100644
 +--- a/drivers/net/ethernet/zte/zx279133-np.c
 ++++ b/drivers/net/ethernet/zte/zx279133-np.c
-+@@ -9171,3 +9171,172 @@ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
++@@ -9171,3 +9171,188 @@ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
 + 		return zx279133_spa_indirect_write(eth, mem, word, *data);
 + 	return zx279133_spa_indirect_read(eth, mem, word, data);
 + }
@@ -104,18 +104,34 @@ new file mode 100644
 ++		if (ret)
 ++			return ret;
 ++		/*
-++		 * OEM mf_port_brd_flood_en_set(): SPA attr 0x47 (word 19,
-++		 * bit 24) is the per-port broadcast-flood enable. It was 0
-++		 * on every port, so the group was never used.
+++		 * OEM per-port flood enables live in SPA attr 0x47 (word 19):
+++		 * bit 22 multicast flood, bit 24 broadcast flood. ZWRT mirrors
+++		 * every SPA attribute into the MF ERAM entry of that port
+++		 * (block MF_ERAM_BASE_BLOCK + mem; words {0, a17, a18, a19}),
+++		 * so update both copies.
 ++		 */
 ++		{
-++			u32 a19;
+++			u32 a19, row[ZX279133_SMMU0_WORDS];
+++			u32 en = BIT(22) | BIT(24);
 ++
 ++			ret = zx279133_spa_indirect_read(eth, i, 19, &a19);
 ++			if (ret)
 ++				return ret;
-++			a19 = count ? (a19 | BIT(24)) : (a19 & ~BIT(24));
+++			a19 = count ? (a19 | en) : (a19 & ~en);
 ++			ret = zx279133_spa_indirect_write(eth, i, 19, a19);
+++			if (ret)
+++				return ret;
+++			ret = zx279133_smmu0_read(eth,
+++				(i + ZX279133_MF_ERAM_BASE_BLOCK) << 7, row,
+++				ZX279133_SMMU0_WORDS, ZX279133_SMMU0_CMD_READ);
+++			if (ret)
+++				return ret;
+++			printk(KERN_WARNING
+++			       "zwrt-dbg: FLOODFIX MFERAM mem %u before %08x %08x %08x %08x\n",
+++			       i, row[0], row[1], row[2], row[3]);
+++			row[2] = a18;
+++			row[3] = a19;
+++			ret = zx279133_mf_eram_entry_write(eth, i, row);
 ++			if (ret)
 ++				return ret;
 ++			printk(KERN_WARNING "zwrt-dbg: FLOODFIX mem %u a19=%08x\n",
