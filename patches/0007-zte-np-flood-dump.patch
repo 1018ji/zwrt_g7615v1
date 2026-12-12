@@ -2,7 +2,7 @@ diff --git a/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch b/target/l
 new file mode 100644
 --- /dev/null
 +++ b/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,345 @@
 +From: ZWRT G7615 V1 <noreply@local>
 +Subject: [PATCH] net: zx279133: np: dump/fix the hardware broadcast flood group (zwrt-dbg)
 +
@@ -18,7 +18,7 @@ new file mode 100644
 +index 6234695..570779d 100644
 +--- a/drivers/net/ethernet/zte/zx279133-np.c
 ++++ b/drivers/net/ethernet/zte/zx279133-np.c
-+@@ -9171,3 +9171,273 @@ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
++@@ -9171,3 +9171,329 @@ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
 + 		return zx279133_spa_indirect_write(eth, mem, word, *data);
 + 	return zx279133_spa_indirect_read(eth, mem, word, data);
 + }
@@ -215,7 +215,7 @@ new file mode 100644
 ++
 ++	n = sscanf(cmd, "%c %x %x %x %x %x", &op, &a[0], &a[1], &a[2], &a[3],
 ++		   &a[4]);
-++	if (n < 2)
+++	if (n < 1)
 ++		return -EINVAL;
 ++	switch (op) {
 ++	case 'g':
@@ -261,6 +261,62 @@ new file mode 100644
 ++			       "zwrt-dbg: POKE eram[%u] readback %08x %08x %08x %08x\n",
 ++			       a[0], v[0], v[1], v[2], v[3]);
 ++		return ret;
+++	case 'r':
+++		/* raw PPS/NP register read: "r <offset_hex>" */
+++		if (a[0] >= 0x1000000 || (a[0] & 3))
+++			return -EINVAL;
+++		printk(KERN_WARNING "zwrt-dbg: POKE reg[%x]=%08x\n", a[0],
+++		       readl(eth->pps_base + a[0]));
+++		return 0;
+++	case 'w':
+++		/* raw PPS/NP register write: "w <offset_hex> <value_hex>" */
+++		if (n < 3 || a[0] >= 0x1000000 || (a[0] & 3))
+++			return -EINVAL;
+++		writel(a[1], eth->pps_base + a[0]);
+++		printk(KERN_WARNING "zwrt-dbg: POKE reg[%x] wrote %08x readback %08x\n",
+++		       a[0], a[1], readl(eth->pps_base + a[0]));
+++		return 0;
+++	case 'R':
+++		/* raw SMMU0 read: "R <cmd_hex> <addr_ind_hex>"
+++		 * (cmd 0xc000000 = 128-bit, 0x8000000 = 64-bit, 0x40000000 = read-clear) */
+++		if (n < 3)
+++			return -EINVAL;
+++		ret = zx279133_smmu0_read(eth, a[1], v, ZX279133_SMMU0_WORDS, a[0]);
+++		if (!ret)
+++			printk(KERN_WARNING
+++			       "zwrt-dbg: POKE smmu[cmd %x addr %x]=%08x %08x %08x %08x\n",
+++			       a[0], a[1], v[0], v[1], v[2], v[3]);
+++		return ret;
+++	case 'D': {
+++		/* like 'C' but prints only the counters that changed since the
+++		 * previous 'D' (first call prints everything non-zero) */
+++		static u64 prev[64];
+++		u32 base = n >= 2 ? a[0] : 0x9001;
+++		u32 i, d[ZX279133_SMMU0_WORDS];
+++		char line[160];
+++		int len = 0;
+++
+++		for (i = 0; i < 64; i++) {
+++			u64 c;
+++
+++			ret = zx279133_smmu0_read(eth, (base << 7) + i * 64, d,
+++						  ZX279133_SMMU0_WORDS,
+++						  ZX279133_SMMU0_CMD_READ64);
+++			if (ret)
+++				return ret;
+++			c = (u64)d[3] << 32 | d[2];
+++			if (c != prev[i])
+++				len += scnprintf(line + len, sizeof(line) - len,
+++						 " %u:+%llu", i, c - prev[i]);
+++			prev[i] = c;
+++			if (len > 120 || (i == 63 && len)) {
+++				printk(KERN_WARNING "zwrt-dbg: STATD%s\n", line);
+++				len = 0;
+++			}
+++		}
+++		printk(KERN_WARNING "zwrt-dbg: STATD done\n");
+++		return 0;
+++	}
 ++	case 'C': {
 ++		/* dump SE stat SDT 0x1b (OEM stat_debug_cnt_print, 64 counters):
 ++		 * "C [base_block_hex]", default base block 0x9001 */

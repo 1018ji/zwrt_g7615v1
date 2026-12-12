@@ -2,7 +2,7 @@ diff --git a/target/linux/zte/patches-7.3/740-zte-woe-sta-debug-log.patch b/targ
 new file mode 100644
 --- /dev/null
 +++ b/target/linux/zte/patches-7.3/740-zte-woe-sta-debug-log.patch
-@@ -0,0 +1,961 @@
+@@ -0,0 +1,964 @@
 +From: ZWRT G7615 V1 <noreply@local>
 +Subject: [PATCH] net: zx279133: WiFi/WOE debug logging (zwrt-dbg), default off
 +
@@ -325,7 +325,7 @@ new file mode 100644
 + }
 + EXPORT_SYMBOL_GPL(zte_wifi_vport_unregister);
 + 
-+@@ -1898,6 +2021,244 @@ static void zx279133_wifi_mul_zcam_build(u32 words[4], const u8 *mac,
++@@ -1898,6 +2021,247 @@ static void zx279133_wifi_mul_zcam_build(u32 words[4], const u8 *mac,
 + 	bytes[6] = (r41 >> 24) & 0xffU;
 + }
 + 
@@ -415,6 +415,9 @@ new file mode 100644
 ++ *   echo "s <mem> <word> <hex>"                 SPA word write
 ++ *   echo "e <block>"                            SE ERAM 128-bit block read
 ++ *   echo "E <block> <w0> <w1> <w2> <w3>"        SE ERAM block write
+++ *   echo "r <off>" / "w <off> <val>"             raw PPS register read/write
+++ *   echo "R <cmd> <addr_ind>"                   raw SMMU0 read (cmd c000000/8000000)
+++ *   echo C / D [base_block]                     OEM SE stat counters (D = delta)
 ++ * all numbers hex; results are printed with the "zwrt-dbg: POKE" prefix.
 ++ */
 ++int zx279133_np_dbg_poke(struct zx279133_eth *eth, const char *cmd);
