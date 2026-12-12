@@ -1,0 +1,67 @@
+diff --git a/target/linux/zte/patches-7.3/742-zte-tx-mc-descriptor-knobs.patch b/target/linux/zte/patches-7.3/742-zte-tx-mc-descriptor-knobs.patch
+new file mode 100644
+--- /dev/null
++++ b/target/linux/zte/patches-7.3/742-zte-tx-mc-descriptor-knobs.patch
+@@ -0,0 +1,62 @@
++From: ZWRT G7615 V1 <noreply@local>
++Subject: [PATCH] net: zx279133: TX descriptor experiment knobs for multicast/broadcast frames
++
++CPU-originated frames whose destination MAC has the multicast bit (ARP
++broadcast, ...) never leave the NPU.  Add runtime module parameters
++(default 0, no change) that XOR bits into the TX descriptor words of such
++frames so the missing flag can be found without rebuilding:
++  /sys/module/npu/parameters/zwrt_tx_mc_{len,m0,m1,m2,m3,m4,m5}
++
++Must stay numbered after every patch touching zx279133-netdev.c (730).
++
++diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
++index 43fbe66..1a2865f 100644
++--- a/drivers/net/ethernet/zte/zx279133-netdev.c
+++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
++@@ -28,6 +28,27 @@
++ #include "zx279133.h"
++ #include "zx279133-lan.h"
++ 
+++/*
+++ * zwrt-dbg experiment (runtime, default 0 = no change): XOR these values into
+++ * the TX descriptor of CPU frames whose destination MAC has the multicast bit
+++ * (broadcast included), to find the flag the NPU needs to egress them.
+++ *   echo 0x... > /sys/module/npu/parameters/zwrt_tx_mc_{len,m0,m1,m2,m3,m4,m5}
+++ */
+++static unsigned int zwrt_tx_mc_len;
+++static unsigned int zwrt_tx_mc_m0;
+++static unsigned int zwrt_tx_mc_m1;
+++static unsigned int zwrt_tx_mc_m2;
+++static unsigned int zwrt_tx_mc_m3;
+++static unsigned int zwrt_tx_mc_m4;
+++static unsigned int zwrt_tx_mc_m5;
+++module_param(zwrt_tx_mc_len, uint, 0644);
+++module_param(zwrt_tx_mc_m0, uint, 0644);
+++module_param(zwrt_tx_mc_m1, uint, 0644);
+++module_param(zwrt_tx_mc_m2, uint, 0644);
+++module_param(zwrt_tx_mc_m3, uint, 0644);
+++module_param(zwrt_tx_mc_m4, uint, 0644);
+++module_param(zwrt_tx_mc_m5, uint, 0644);
+++
++ static bool companion_miniolt_netdev;
++ module_param(companion_miniolt_netdev, bool, 0444);
++ MODULE_PARM_DESC(companion_miniolt_netdev,
++@@ -681,6 +702,18 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
++ 			desc->metadata[4] = cpu_to_le32(0x08000000U |
++ 							((u32)qid << 16));
++ 	}
+++	if (unlikely(zwrt_tx_mc_len | zwrt_tx_mc_m0 | zwrt_tx_mc_m1 |
+++		     zwrt_tx_mc_m2 | zwrt_tx_mc_m3 | zwrt_tx_mc_m4 |
+++		     zwrt_tx_mc_m5) && skb->len >= ETH_ALEN &&
+++		    is_multicast_ether_addr(skb->data)) {
+++		desc->length_flags ^= cpu_to_le32(zwrt_tx_mc_len);
+++		desc->metadata[0] ^= cpu_to_le32(zwrt_tx_mc_m0);
+++		desc->metadata[1] ^= cpu_to_le32(zwrt_tx_mc_m1);
+++		desc->metadata[2] ^= cpu_to_le32(zwrt_tx_mc_m2);
+++		desc->metadata[3] ^= cpu_to_le32(zwrt_tx_mc_m3);
+++		desc->metadata[4] ^= cpu_to_le32(zwrt_tx_mc_m4);
+++		desc->metadata[5] ^= cpu_to_le32(zwrt_tx_mc_m5);
+++	}
++ 	slot->skb = skb;
++ 	slot->ndev = ndev;
++ 	slot->dma = dma;
