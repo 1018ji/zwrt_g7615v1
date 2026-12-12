@@ -2,9 +2,9 @@ diff --git a/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch b/target/l
 new file mode 100644
 --- /dev/null
 +++ b/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,164 @@
 +From: ZWRT G7615 V1 <noreply@local>
-+Subject: [PATCH] net: zx279133: np: read-only dump of the hardware flood config (zwrt-dbg)
++Subject: [PATCH] net: zx279133: np: dump/fix the hardware broadcast flood group (zwrt-dbg)
 +
 +When the npu module parameter zwrt_dbg is switched on, print the per-port SPA
 +words 17/18 (OEM attr 0x45/0x46, broadcast flood group) and the flood group
@@ -15,13 +15,95 @@ new file mode 100644
 +must stay numbered after every patch touching zx279133-np.c (729).
 +
 +diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-+index 6234695..f5ee75f 100644
++index 6234695..2dfe821 100644
 +--- a/drivers/net/ethernet/zte/zx279133-np.c
 ++++ b/drivers/net/ethernet/zte/zx279133-np.c
-+@@ -9171,3 +9171,86 @@ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
++@@ -9171,3 +9171,148 @@ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
 + 		return zx279133_spa_indirect_write(eth, mem, word, *data);
 + 	return zx279133_spa_indirect_read(eth, mem, word, data);
 + }
+++
+++/* locate the SE ERAM block base of SDT 3 (flood group table, 32-bit entries) */
+++static int zwrt_dbg_sdt3_base(struct zx279133_eth *eth, u32 *out)
+++{
+++	u32 base = zx279133_smmu0_eram_start(eth);
+++	unsigned int i;
+++
+++	for (i = 0; i < ARRAY_SIZE(zx279133_core_sdt_info); i++) {
+++		const u32 *entry = zx279133_core_sdt_info[i];
+++		u32 bits, depth, b;
+++
+++		if (entry[0] == 0x34 && !eth->zx201_tagging)
+++			continue;
+++		if (entry[1] != 1 && entry[1] != 5)
+++			continue;
+++		bits = zx279133_se_sdt_bit_len[entry[2] & 7];
+++		depth = DIV_ROUND_UP(bits * entry[3], 128);
+++		b = zx279133_smmu0_eram_alloc(eth, &base, depth);
+++		if (entry[0] == 3) {
+++			*out = b;
+++			return 0;
+++		}
+++	}
+++	return -ENOENT;
+++}
+++
+++/*
+++ * zwrt-dbg experiment: fill the broadcast flood group that every LAN port's
+++ * SPA word 17 points at (OEM mf_port_brd_floodcontrlmask_set(): members are
+++ * written as plain port numbers, SPA word 18 bits 25:20 hold the count).
+++ * mask == 0 empties the group again.  Process context only.
+++ */
+++int zx279133_np_dbg_flood_fix(struct zx279133_eth *eth, u32 mask)
+++{
+++	static const u32 lan_mems[] = { 2, 3, 4, 6 };
+++	u32 sdt_base, a17, a18, grp, v[4], count = 0, ports[10];
+++	unsigned int i, k;
+++	int ret;
+++
+++	if (!eth)
+++		return -ENODEV;
+++	ret = zwrt_dbg_sdt3_base(eth, &sdt_base);
+++	if (ret)
+++		return ret;
+++	ret = zx279133_spa_indirect_read(eth, 6, 17, &a17);
+++	if (ret)
+++		return ret;
+++	grp = a17 >> 20;
+++	if (grp < 0x40 || grp > 0x170) {
+++		printk(KERN_WARNING "zwrt-dbg: FLOODFIX unexpected group idx 0x%x\n",
+++		       grp);
+++		return -EINVAL;
+++	}
+++	for (i = 0; i < 32 && count < ARRAY_SIZE(ports); i++)
+++		if (mask & BIT(i))
+++			ports[count++] = i;
+++
+++	for (k = 0; k < ARRAY_SIZE(ports); k++) {
+++		u32 idx = grp + k, val = k < count ? ports[k] : 0;
+++
+++		ret = zx279133_native_eram_io(eth, sdt_base + idx / 4, v, false);
+++		if (ret)
+++			return ret;
+++		v[idx % 4] = val;
+++		ret = zx279133_native_eram_io(eth, sdt_base + idx / 4, v, true);
+++		if (ret)
+++			return ret;
+++	}
+++	for (i = 0; i < ARRAY_SIZE(lan_mems); i++) {
+++		ret = zx279133_spa_indirect_read(eth, lan_mems[i], 18, &a18);
+++		if (ret)
+++			return ret;
+++		a18 = (a18 & ~GENMASK(25, 20)) | (count << 20);
+++		ret = zx279133_spa_indirect_write(eth, lan_mems[i], 18, a18);
+++		if (ret)
+++			return ret;
+++	}
+++	printk(KERN_WARNING
+++	       "zwrt-dbg: FLOODFIX group idx 0x%x sdt3 base %u: %u members (mask 0x%x)\n",
+++	       grp, sdt_base, count, mask);
+++	return 0;
+++}
 ++
 ++/*
 ++ * zwrt-dbg (read only): dump the hardware broadcast-flood configuration the
@@ -33,8 +115,7 @@ new file mode 100644
 ++void zx279133_np_dbg_dump_flood(struct zx279133_eth *eth)
 ++{
 ++	static const u32 addrs[5] = { 10, 13, 17, 18, 19 };
-++	u32 base, sdt_base = 0, v[4];
-++	bool found = false;
+++	u32 sdt_base = 0, v[4];
 ++	unsigned int i, mem;
 ++
 ++	if (!eth)
@@ -66,26 +147,7 @@ new file mode 100644
 ++		       bad ? " (read error)" : "");
 ++	}
 ++
-++	/* no np_ind_lock here: zx279133_smmu0_read() takes it per access */
-++	base = zx279133_smmu0_eram_start(eth);
-++	for (i = 0; i < ARRAY_SIZE(zx279133_core_sdt_info); i++) {
-++		const u32 *entry = zx279133_core_sdt_info[i];
-++		u32 bits, depth, b;
-++
-++		if (entry[0] == 0x34 && !eth->zx201_tagging)
-++			continue;
-++		if (entry[1] != 1 && entry[1] != 5)
-++			continue;
-++		bits = zx279133_se_sdt_bit_len[entry[2] & 7];
-++		depth = DIV_ROUND_UP(bits * entry[3], 128);
-++		b = zx279133_smmu0_eram_alloc(eth, &base, depth);
-++		if (entry[0] == 3) {
-++			sdt_base = b;
-++			found = true;
-++			break;
-++		}
-++	}
-++	if (!found) {
+++	if (zwrt_dbg_sdt3_base(eth, &sdt_base)) {
 ++		printk(KERN_WARNING "zwrt-dbg: FLOOD sdt3 base not found\n");
 ++		return;
 ++	}

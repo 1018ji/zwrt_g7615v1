@@ -2,7 +2,7 @@ diff --git a/target/linux/zte/patches-7.3/740-zte-woe-sta-debug-log.patch b/targ
 new file mode 100644
 --- /dev/null
 +++ b/target/linux/zte/patches-7.3/740-zte-woe-sta-debug-log.patch
-@@ -0,0 +1,871 @@
+@@ -0,0 +1,915 @@
 +From: ZWRT G7615 V1 <noreply@local>
 +Subject: [PATCH] net: zx279133: WiFi/WOE debug logging (zwrt-dbg), default off
 +
@@ -144,7 +144,7 @@ new file mode 100644
 + 						eth, skb, dst_port);
 + 					goto release_desc;
 +diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
-+index 58ac668..fdce98e 100644
++index 58ac668..86a66e4 100644
 +--- a/drivers/net/ethernet/zte/zx279133-wifi.c
 ++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
 +@@ -48,6 +48,7 @@
@@ -325,7 +325,7 @@ new file mode 100644
 + }
 + EXPORT_SYMBOL_GPL(zte_wifi_vport_unregister);
 + 
-+@@ -1898,6 +2021,154 @@ static void zx279133_wifi_mul_zcam_build(u32 words[4], const u8 *mac,
++@@ -1898,6 +2021,198 @@ static void zx279133_wifi_mul_zcam_build(u32 words[4], const u8 *mac,
 + 	bytes[6] = (r41 >> 24) & 0xffU;
 + }
 + 
@@ -364,6 +364,50 @@ new file mode 100644
 ++		zx279133_np_dbg_dump_flood(eth);
 ++}
 ++static DECLARE_WORK(zwrt_dbg_flood_work, zwrt_dbg_flood_work_fn);
+++
+++/*
+++ * Experiment: echo 92 > /sys/module/npu/parameters/zwrt_flood_mask
+++ * fills the (empty) hardware broadcast flood group with ports 2,3,4,6
+++ * (mask 0x5c); echo 0 empties it again.
+++ */
+++int zx279133_np_dbg_flood_fix(struct zx279133_eth *eth, u32 mask);
+++static unsigned int zwrt_flood_mask;
+++static unsigned int zwrt_flood_mask_pending;
+++
+++static void zwrt_flood_fix_work_fn(struct work_struct *work)
+++{
+++	struct zx279133_eth *eth;
+++	int ret;
+++
+++	rcu_read_lock();
+++	eth = rcu_dereference(zx279133_wifi_primary_eth);
+++	rcu_read_unlock();
+++	if (!eth)
+++		return;
+++	ret = zx279133_np_dbg_flood_fix(eth, READ_ONCE(zwrt_flood_mask_pending));
+++	printk(KERN_WARNING "zwrt-dbg: FLOODFIX mask=0x%x ret=%d\n",
+++	       READ_ONCE(zwrt_flood_mask_pending), ret);
+++}
+++static DECLARE_WORK(zwrt_flood_fix_work, zwrt_flood_fix_work_fn);
+++
+++static int zwrt_flood_mask_set(const char *val, const struct kernel_param *kp)
+++{
+++	int ret = param_set_uint(val, kp);
+++
+++	if (!ret) {
+++		WRITE_ONCE(zwrt_flood_mask_pending, READ_ONCE(zwrt_flood_mask));
+++		queue_work(system_percpu_wq, &zwrt_flood_fix_work);
+++	}
+++	return ret;
+++}
+++
+++static const struct kernel_param_ops zwrt_flood_mask_ops = {
+++	.set = zwrt_flood_mask_set,
+++	.get = param_get_uint,
+++};
+++module_param_cb(zwrt_flood_mask, &zwrt_flood_mask_ops, &zwrt_flood_mask, 0644);
+++MODULE_PARM_DESC(zwrt_flood_mask,
+++		 "zwrt-dbg experiment: HW broadcast flood group member port mask (0 = empty)");
 ++
 ++static int zwrt_dbg_set(const char *val, const struct kernel_param *kp)
 ++{
@@ -480,7 +524,7 @@ new file mode 100644
 + static void zx279133_wifi_sta_work_fn(struct work_struct *work)
 + {
 + 	struct zx279133_eth *eth =
-+@@ -1908,10 +2179,18 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++@@ -1908,10 +2223,18 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
 + 	bool retry = false, sta_changed = false;
 + 	unsigned int i;
 + 
@@ -501,7 +545,7 @@ new file mode 100644
 + 
 + 	/*
 + 	 * Two-pass STA sync: Pass 0 deletes/evicts stale entries first so a
-+@@ -1958,8 +2237,17 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++@@ -1958,8 +2281,17 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
 + 			}
 + 			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
 + 
@@ -519,7 +563,7 @@ new file mode 100644
 + 				(void)zte_nppt_zcam_write(np, snap.zblock, snap.zcell,
 + 							  snap.zaddr, zeros, 8);
 + 				zte_nppt_zcam_release(np, snap.zblock, snap.zcell,
-+@@ -1967,6 +2255,10 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++@@ -1967,6 +2299,10 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
 + 				snap.zcam_valid = false;
 + 			}
 + 			if (snap.mul_zcam_valid) {
@@ -530,7 +574,7 @@ new file mode 100644
 + 				(void)zte_nppt_zcam_write(np, snap.mul_zblock,
 + 							  snap.mul_zcell,
 + 							  snap.mul_zaddr, zeros, 4);
-+@@ -1981,6 +2273,9 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++@@ -1981,6 +2317,9 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
 + 				    snap.sta_slot < ZX279133_WIFI_MAX_STA_SLOTS) {
 + 					u16 base = snap.sta_slot * 8U;
 + 
@@ -540,7 +584,7 @@ new file mode 100644
 + 					for (t = 0; t < 8U; t++)
 + 						(void)zx279133_np_wltbl_tid_write_locked(
 + 							eth, base + t, snap.band_idx,
-+@@ -2014,6 +2309,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++@@ -2014,6 +2353,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
 + 			key16[3] = snap.mac[2];
 + 			key16[4] = snap.mac[1];
 + 			key16[5] = snap.mac[0];
@@ -548,7 +592,7 @@ new file mode 100644
 + 			ret = zte_nppt_zcam_alloc(np, key16,
 + 						  ZX279133_WLTBL_STAID_SELECTOR,
 + 						  &zb, &zc, &za);
-+@@ -2034,6 +2330,9 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++@@ -2034,6 +2374,9 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
 + 						       snap.bss_idx,
 + 						       snap.dl_plcr_en,
 + 						       snap.dl_plcr_bucket);
@@ -558,7 +602,7 @@ new file mode 100644
 + 			ret = zte_nppt_zcam_write(np, zb, zc, za, words, 8);
 + 			if (ret) {
 + 				zte_nppt_zcam_release(np, zb, zc, za);
-+@@ -2060,6 +2359,8 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++@@ -2060,6 +2403,8 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
 + 					mkey16[1] = (mp >> 8) & 0xffU;
 + 					mkey16[2] = (mp >> 16) & 0xffU;
 + 					mkey16[3] = (mp >> 24) & 0xffU;
@@ -567,7 +611,7 @@ new file mode 100644
 + 					if (!zte_nppt_zcam_alloc(
 + 						    np, mkey16,
 + 						    ZX279133_WLTBL_MUL_SELECTOR,
-+@@ -2077,6 +2378,9 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++@@ -2077,6 +2422,9 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
 + 					}
 + 				}
 + 
@@ -577,7 +621,7 @@ new file mode 100644
 + 				/* Preserve active BAID bindings in SDT 0x67 across STA reprograms */
 + 				for (t = 0; t < 8U; t++)
 + 					(void)zx279133_np_wltbl_tid_write_locked(
-+@@ -2104,9 +2408,12 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++@@ -2104,9 +2452,12 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
 + 		}
 + 	}
 + 
@@ -590,7 +634,7 @@ new file mode 100644
 + 	if (eth->hardware_prepared) {
 + 		unsigned int b;
 + 
-+@@ -2136,6 +2443,11 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++@@ -2136,6 +2487,11 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
 + 			}
 + 			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
 + 
@@ -602,7 +646,7 @@ new file mode 100644
 + 			if (!bsnap.valid) {
 + 				if (bsnap.hw_programmed) {
 + 					if (sta_owned)
-+@@ -2227,12 +2539,19 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
++@@ -2227,12 +2583,19 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
 + 		}
 + 	}
 + 	mutex_unlock(&eth->datapath_lock);
@@ -622,7 +666,7 @@ new file mode 100644
 + 	if (retry)
 + 		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work,
 + 				 msecs_to_jiffies(10));
-+@@ -2252,6 +2571,9 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
++@@ -2252,6 +2615,9 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
 + 	struct zx279133_wifi_slot *vslot;
 + 	unsigned long flags;
 + 	bool need_work = false;
@@ -632,7 +676,7 @@ new file mode 100644
 + 
 + 	if (wcid >= ZX279133_WIFI_MAX_WCIDS ||
 + 	    vport < ZX279133_WIFI_VPORT_BASE ||
-+@@ -2266,6 +2588,8 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
++@@ -2266,6 +2632,8 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
 + 	}
 + 
 + 	vslot = &eth->wifi_slots[vport - ZX279133_WIFI_VPORT_BASE];
@@ -641,7 +685,7 @@ new file mode 100644
 + 	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
 + 	sta = &eth->wifi_stas[wcid];
 + 	if (valid) {
-+@@ -2285,6 +2609,8 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
++@@ -2285,6 +2653,8 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
 + 				if (j == wcid || !other->valid ||
 + 				    !ether_addr_equal(other->mac, mac))
 + 					continue;
@@ -650,7 +694,7 @@ new file mode 100644
 + 				other->valid = false;
 + 				other->dirty = true;
 + 				for (b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {
-+@@ -2302,6 +2628,7 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
++@@ -2302,6 +2672,7 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
 + 		if (sta->valid &&
 + 		    (sta->vport != vport ||
 + 		     (mac && !ether_addr_equal(sta->mac, mac)))) {
@@ -658,7 +702,7 @@ new file mode 100644
 + 			for (b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {
 + 				if (eth->wifi_bas[b].valid &&
 + 				    eth->wifi_bas[b].wcid == wcid) {
-+@@ -2352,12 +2679,18 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
++@@ -2352,12 +2723,18 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
 + 				}
 + 			}
 + 		} else if (sta->valid) {
@@ -677,7 +721,7 @@ new file mode 100644
 + 	rcu_read_unlock();
 + 	return 0;
 + }
-+@@ -2395,6 +2728,9 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
++@@ -2395,6 +2772,9 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
 + 		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
 + 	}
 + 
@@ -687,7 +731,7 @@ new file mode 100644
 + 	mutex_lock(&eth->datapath_lock);
 + 	if (eth->hardware_prepared) {
 + 		ret = zx279133_np_wltbl_baid_update_locked(eth, baid, wcid,
-+@@ -2405,6 +2741,7 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
++@@ -2405,6 +2785,7 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
 + 				baid, valid, true);
 + 	}
 + 	mutex_unlock(&eth->datapath_lock);
@@ -695,7 +739,7 @@ new file mode 100644
 + 	return ret;
 + }
 + EXPORT_SYMBOL_GPL(zte_wltbl_baid_update);
-+@@ -2533,6 +2870,9 @@ int zte_woe_ba_alloc_and_setup(u16 wcid, u8 vport, u8 tid, u16 win_size,
++@@ -2533,6 +2914,9 @@ int zte_woe_ba_alloc_and_setup(u16 wcid, u8 vport, u8 tid, u16 win_size,
 + 	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
 + 	if (need_work)
 + 		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
@@ -705,7 +749,7 @@ new file mode 100644
 + 	rcu_read_unlock();
 + 	return found >= 0 ? found : -ENOSPC;
 + }
-+@@ -2565,6 +2905,8 @@ void zte_woe_ba_delete(u16 wcid, u8 vport, u8 tid)
++@@ -2565,6 +2949,8 @@ void zte_woe_ba_delete(u16 wcid, u8 vport, u8 tid)
 + 	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
 + 	if (need_work)
 + 		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
