@@ -2,7 +2,7 @@ diff --git a/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch b/target/l
 new file mode 100644
 --- /dev/null
 +++ b/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,102 @@
 +From: ZWRT G7615 V1 <noreply@local>
 +Subject: [PATCH] net: zx279133: np: read-only dump of the hardware flood config (zwrt-dbg)
 +
@@ -15,10 +15,10 @@ new file mode 100644
 +must stay numbered after every patch touching zx279133-np.c (729).
 +
 +diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-+index 6234695..dc180c0 100644
++index 6234695..f5ee75f 100644
 +--- a/drivers/net/ethernet/zte/zx279133-np.c
 ++++ b/drivers/net/ethernet/zte/zx279133-np.c
-+@@ -9171,3 +9171,88 @@ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
++@@ -9171,3 +9171,86 @@ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
 + 		return zx279133_spa_indirect_write(eth, mem, word, *data);
 + 	return zx279133_spa_indirect_read(eth, mem, word, data);
 + }
@@ -66,7 +66,7 @@ new file mode 100644
 ++		       bad ? " (read error)" : "");
 ++	}
 ++
-++	mutex_lock(&eth->np_ind_lock);
+++	/* no np_ind_lock here: zx279133_smmu0_read() takes it per access */
 ++	base = zx279133_smmu0_eram_start(eth);
 ++	for (i = 0; i < ARRAY_SIZE(zx279133_core_sdt_info); i++) {
 ++		const u32 *entry = zx279133_core_sdt_info[i];
@@ -86,7 +86,6 @@ new file mode 100644
 ++		}
 ++	}
 ++	if (!found) {
-++		mutex_unlock(&eth->np_ind_lock);
 ++		printk(KERN_WARNING "zwrt-dbg: FLOOD sdt3 base not found\n");
 ++		return;
 ++	}
@@ -104,6 +103,5 @@ new file mode 100644
 ++			       "zwrt-dbg: FLOODTBL idx=0x%x: %08x %08x %08x %08x\n",
 ++			       i * 4, v[0], v[1], v[2], v[3]);
 ++	}
-++	mutex_unlock(&eth->np_ind_lock);
 ++	printk(KERN_WARNING "zwrt-dbg: FLOOD dump done\n");
 ++}
