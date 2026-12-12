@@ -2,20 +2,24 @@ diff --git a/target/linux/zte/patches-7.3/742-zte-tx-mc-descriptor-knobs.patch b
 new file mode 100644
 --- /dev/null
 +++ b/target/linux/zte/patches-7.3/742-zte-tx-mc-descriptor-knobs.patch
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,189 @@
 +From: ZWRT G7615 V1 <noreply@local>
-+Subject: [PATCH] net: zx279133: TX descriptor experiment knobs for multicast/broadcast frames
++Subject: [PATCH] net: zx279133: multicast/broadcast TX workaround + descriptor knobs
 +
 +CPU-originated frames whose destination MAC has the multicast bit (ARP
-+broadcast, ...) never leave the NPU.  Add runtime module parameters
-+(default 0, no change) that XOR bits into the TX descriptor words of such
-+frames so the missing flag can be found without rebuilding:
-+  /sys/module/npu/parameters/zwrt_tx_mc_{len,m0,m1,m2,m3,m4,m5}
++broadcast, ND, ...) never leave the NPU, unicast ones do.
 +
-+Must stay numbered after every patch touching zx279133-netdev.c (730).
++ * zwrt_mc2uc (default 0): on a bridged LAN port, send such a frame as one
++   unicast copy per host MAC recently seen on that port (learned in the IDM
++   RX path), destination rewritten.
++ * zwrt_tx_mc_{len,m0..m5} (default 0): XOR bits into the TX descriptor of
++   such frames, to look for the flag the NPU needs.
++
++Runtime: /sys/module/npu/parameters/.  Must stay numbered after every patch
++touching zx279133-netdev.c (730) and 740 (idm.c).
 +
 +diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
-+index 43fbe66..1a2865f 100644
++index 43fbe66..57d6e87 100644
 +--- a/drivers/net/ethernet/zte/zx279133-netdev.c
 ++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
 +@@ -28,6 +28,27 @@
@@ -46,7 +50,113 @@ new file mode 100644
 + static bool companion_miniolt_netdev;
 + module_param(companion_miniolt_netdev, bool, 0444);
 + MODULE_PARM_DESC(companion_miniolt_netdev,
-+@@ -681,6 +702,18 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
++@@ -440,6 +461,93 @@ static bool zx279133_tx_csum_supported(struct sk_buff *skb)
++ 		iph->protocol == IPPROTO_TCP;
++ }
++ 
+++/*
+++ * The NPU silently drops every CPU-originated frame whose destination MAC has
+++ * the multicast bit (ARP broadcast, ND, mDNS, ...), while unicast frames are
+++ * fine.  With zwrt_mc2uc=1 such a frame, sent on a bridged LAN port, is
+++ * replaced by one unicast copy per host MAC recently seen on that port
+++ * (learned from RX), destination rewritten.  Default off.
+++ */
+++#define ZWRT_MC_MAX		64
+++#define ZWRT_MC_FANOUT		16
+++#define ZWRT_MC_AGE		(300 * HZ)
+++
+++struct zwrt_mc_ent {
+++	struct net_device *dev;
+++	unsigned long seen;
+++	u8 mac[ETH_ALEN];
+++};
+++
+++static struct zwrt_mc_ent zwrt_mc_tab[ZWRT_MC_MAX];
+++static DEFINE_SPINLOCK(zwrt_mc_lock);
+++static bool zwrt_mc2uc;
+++module_param(zwrt_mc2uc, bool, 0644);
+++MODULE_PARM_DESC(zwrt_mc2uc,
+++		 "send CPU broadcast/multicast frames on bridged LAN ports as per-host unicast copies");
+++
+++void zwrt_mc_learn(struct net_device *dev, const u8 *mac);
+++void zwrt_mc_learn(struct net_device *dev, const u8 *mac)
+++{
+++	unsigned long now = jiffies;
+++	int i, slot = -1;
+++
+++	if (!READ_ONCE(zwrt_mc2uc) || !is_valid_ether_addr(mac))
+++		return;
+++	spin_lock_bh(&zwrt_mc_lock);
+++	for (i = 0; i < ZWRT_MC_MAX; i++) {
+++		struct zwrt_mc_ent *e = &zwrt_mc_tab[i];
+++
+++		if (e->dev == dev && ether_addr_equal(e->mac, mac)) {
+++			e->seen = now;
+++			goto out;
+++		}
+++		if (slot < 0 && (!e->dev || time_after(now, e->seen + ZWRT_MC_AGE)))
+++			slot = i;
+++	}
+++	if (slot < 0)
+++		slot = now % ZWRT_MC_MAX;
+++	zwrt_mc_tab[slot].dev = dev;
+++	zwrt_mc_tab[slot].seen = now;
+++	ether_addr_copy(zwrt_mc_tab[slot].mac, mac);
+++out:
+++	spin_unlock_bh(&zwrt_mc_lock);
+++}
+++
+++static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+++					      struct net_device *hw_ndev,
+++					      struct net_device *ndev);
+++
+++static bool zwrt_mc2uc_xmit(struct sk_buff *skb, struct net_device *hw_ndev,
+++			    struct net_device *ndev)
+++{
+++	u8 macs[ZWRT_MC_FANOUT][ETH_ALEN];
+++	unsigned long now = jiffies;
+++	int i, n = 0;
+++
+++	spin_lock_bh(&zwrt_mc_lock);
+++	for (i = 0; i < ZWRT_MC_MAX && n < ZWRT_MC_FANOUT; i++) {
+++		struct zwrt_mc_ent *e = &zwrt_mc_tab[i];
+++
+++		if (e->dev == ndev && time_before(now, e->seen + ZWRT_MC_AGE))
+++			ether_addr_copy(macs[n++], e->mac);
+++	}
+++	spin_unlock_bh(&zwrt_mc_lock);
+++	if (!n)
+++		return false;
+++
+++	for (i = 0; i < n; i++) {
+++		struct sk_buff *c = skb_copy(skb, GFP_ATOMIC);
+++
+++		if (!c)
+++			continue;
+++		ether_addr_copy(c->data, macs[i]);
+++		if (zx279133_start_xmit_common(c, hw_ndev, ndev) != NETDEV_TX_OK)
+++			kfree_skb(c);
+++	}
+++	consume_skb(skb);
+++	return true;
+++}
+++
++ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
++ 					      struct net_device *hw_ndev,
++ 					      struct net_device *ndev)
++@@ -459,6 +567,11 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
++ 	bool hw_csum = false;
++ 	bool sw_csum = false;
++ 
+++	if (unlikely(READ_ONCE(zwrt_mc2uc)) && !is_pon_tx &&
+++	    skb->len >= ETH_HLEN && is_multicast_ether_addr(skb->data) &&
+++	    netif_is_bridge_port(ndev) && zwrt_mc2uc_xmit(skb, hw_ndev, ndev))
+++		return NETDEV_TX_OK;
+++
++ 	spin_lock_bh(&eth->tx_lock);
++ 	/*
++ 	 * Reclaim on every send, not only when the ring is about to overflow.
++@@ -681,6 +794,18 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
 + 			desc->metadata[4] = cpu_to_le32(0x08000000U |
 + 							((u32)qid << 16));
 + 	}
@@ -65,3 +175,20 @@ new file mode 100644
 + 	slot->skb = skb;
 + 	slot->ndev = ndev;
 + 	slot->dma = dma;
++diff --git a/drivers/net/ethernet/zte/zx279133-idm.c b/drivers/net/ethernet/zte/zx279133-idm.c
++index b71ed26..2d0fbdb 100644
++--- a/drivers/net/ethernet/zte/zx279133-idm.c
+++++ b/drivers/net/ethernet/zte/zx279133-idm.c
++@@ -1783,6 +1783,12 @@ deliver_skb:
++ 				zx279133_nppt_l2br_observe_skb(eth, rx_ndev,
++ 							       skb);
++ 			skb->protocol = eth_type_trans(skb, rx_ndev);
+++			{
+++				extern void zwrt_mc_learn(struct net_device *dev,
+++							  const u8 *mac);
+++
+++				zwrt_mc_learn(rx_ndev, eth_hdr(skb)->h_source);
+++			}
++ 			napi_gro_receive(napi, skb);
++ 			if (source_port < ZX279133_WIFI_VPORT_BASE && rx_ndev->tstats)
++ 				dev_sw_netstats_rx_add(rx_ndev, len);
