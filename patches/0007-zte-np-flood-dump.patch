@@ -2,7 +2,7 @@ diff --git a/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch b/target/l
 new file mode 100644
 --- /dev/null
 +++ b/target/linux/zte/patches-7.3/741-zte-np-flood-dump.patch
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,170 @@
 +From: ZWRT G7615 V1 <noreply@local>
 +Subject: [PATCH] net: zx279133: np: dump/fix the hardware broadcast flood group (zwrt-dbg)
 +
@@ -15,10 +15,10 @@ new file mode 100644
 +must stay numbered after every patch touching zx279133-np.c (729).
 +
 +diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-+index 6234695..2dfe821 100644
++index 6234695..570779d 100644
 +--- a/drivers/net/ethernet/zte/zx279133-np.c
 ++++ b/drivers/net/ethernet/zte/zx279133-np.c
-+@@ -9171,3 +9171,148 @@ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
++@@ -9171,3 +9171,154 @@ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
 + 		return zx279133_spa_indirect_write(eth, mem, word, *data);
 + 	return zx279133_spa_indirect_read(eth, mem, word, data);
 + }
@@ -56,7 +56,6 @@ new file mode 100644
 ++ */
 ++int zx279133_np_dbg_flood_fix(struct zx279133_eth *eth, u32 mask)
 ++{
-++	static const u32 lan_mems[] = { 2, 3, 4, 6 };
 ++	u32 sdt_base, a17, a18, grp, v[4], count = 0, ports[10];
 ++	unsigned int i, k;
 ++	int ret;
@@ -90,14 +89,21 @@ new file mode 100644
 ++		if (ret)
 ++			return ret;
 ++	}
-++	for (i = 0; i < ARRAY_SIZE(lan_mems); i++) {
-++		ret = zx279133_spa_indirect_read(eth, lan_mems[i], 18, &a18);
+++	/* every port whose SPA word 17 points at this group (incl. the CPU side) */
+++	for (i = 0; i < 64; i++) {
+++		u32 w17;
+++
+++		if (zx279133_spa_indirect_read(eth, i, 17, &w17) ||
+++		    (w17 >> 20) != grp)
+++			continue;
+++		ret = zx279133_spa_indirect_read(eth, i, 18, &a18);
 ++		if (ret)
 ++			return ret;
 ++		a18 = (a18 & ~GENMASK(25, 20)) | (count << 20);
-++		ret = zx279133_spa_indirect_write(eth, lan_mems[i], 18, a18);
+++		ret = zx279133_spa_indirect_write(eth, i, 18, a18);
 ++		if (ret)
 ++			return ret;
+++		printk(KERN_WARNING "zwrt-dbg: FLOODFIX mem %u a18=%08x\n", i, a18);
 ++	}
 ++	printk(KERN_WARNING
 ++	       "zwrt-dbg: FLOODFIX group idx 0x%x sdt3 base %u: %u members (mask 0x%x)\n",
