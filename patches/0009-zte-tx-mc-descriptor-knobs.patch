@@ -9,7 +9,7 @@ new file mode 100644
 +CPU-originated frames whose destination MAC has the multicast bit (ARP
 +broadcast, ND, ...) never leave the NPU, unicast ones do.
 +
-+ * zwrt_mc2uc (default 0): on a bridged LAN port, send such a frame as one
++ * zwrt_mc2uc (default 1): on a bridged LAN port, send such a frame as one
 +   unicast copy per host MAC recently seen on that port (learned in the IDM
 +   RX path), destination rewritten.
 + * zwrt_tx_mc_{len,m0..m5} (default 0): XOR bits into the TX descriptor of
@@ -57,9 +57,9 @@ new file mode 100644
 ++/*
 ++ * The NPU silently drops every CPU-originated frame whose destination MAC has
 ++ * the multicast bit (ARP broadcast, ND, mDNS, ...), while unicast frames are
-++ * fine.  With zwrt_mc2uc=1 such a frame, sent on a bridged LAN port, is
+++ * fine.  With zwrt_mc2uc=1 (the default) such a frame, sent on a bridged LAN port, is
 ++ * replaced by one unicast copy per host MAC recently seen on that port
-++ * (learned from RX), destination rewritten.  Default off.
+++ * (learned from RX), destination rewritten.  Default on.
 ++ */
 ++#define ZWRT_MC_MAX		64
 ++#define ZWRT_MC_FANOUT		16
@@ -73,7 +73,7 @@ new file mode 100644
 ++
 ++static struct zwrt_mc_ent zwrt_mc_tab[ZWRT_MC_MAX];
 ++static DEFINE_SPINLOCK(zwrt_mc_lock);
-++static bool zwrt_mc2uc;
+++static bool zwrt_mc2uc = true;
 ++module_param(zwrt_mc2uc, bool, 0644);
 ++MODULE_PARM_DESC(zwrt_mc2uc,
 ++		 "send CPU broadcast/multicast frames on bridged LAN ports as per-host unicast copies");
