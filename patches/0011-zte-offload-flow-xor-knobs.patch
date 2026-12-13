@@ -1,0 +1,58 @@
+diff --git a/target/linux/zte/patches-7.3/744-zte-offload-flow-xor-knobs.patch b/target/linux/zte/patches-7.3/744-zte-offload-flow-xor-knobs.patch
+new file mode 100644
+--- /dev/null
++++ b/target/linux/zte/patches-7.3/744-zte-offload-flow-xor-knobs.patch
+@@ -0,0 +1,53 @@
++From: ZWRT G7615 V1 <noreply@local>
++Subject: [PATCH] net: zx279133: offload: debug knobs to XOR bytes of the hardware flow response
++
++With hardware flow offload on, LAN->WAN ACKs of NATed TCP never reach the
++server once the flows are installed (downloads die at the server's initial
++window).  zwrt_fx_up / zwrt_fx_dn ("idx=val,..." hex) XOR bytes of the 32-byte
++response of newly created upstream (SNAT) / downstream flows, so the faulty
++field can be bisected at runtime.  No behaviour change while they are empty.
++
++diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
++index 60175b7..d07697e 100644
++--- a/drivers/net/ethernet/zte/zx279133-offload.c
+++++ b/drivers/net/ethernet/zte/zx279133-offload.c
++@@ -130,6 +130,28 @@ static unsigned int police_burst_unit = 1;
++ module_param(police_burst_unit, uint, 0444);
++ MODULE_PARM_DESC(police_burst_unit, "Experimental bytes per CBS token (hypothesis)");
++ 
+++/* Debug: XOR bytes of the 32-byte flow response, "idx=val,idx=val" (hex). */
+++static char zwrt_fx_up[64];
+++module_param_string(zwrt_fx_up, zwrt_fx_up, sizeof(zwrt_fx_up), 0644);
+++static char zwrt_fx_dn[64];
+++module_param_string(zwrt_fx_dn, zwrt_fx_dn, sizeof(zwrt_fx_dn), 0644);
+++
+++static void zwrt_fast_xor(u8 *fast, const char *s)
+++{
+++	unsigned int idx, val;
+++	int n;
+++
+++	while (*s) {
+++		if (sscanf(s, "%x=%x%n", &idx, &val, &n) != 2)
+++			break;
+++		if (idx < 32)
+++			fast[idx] ^= val;
+++		s += n;
+++		while (*s == ',' || *s == ' ')
+++			s++;
+++	}
+++}
+++
++ #define ZX279133_FAST_KEY_SIZE		16
++ #define ZX279133_FAST_DATA_SIZE		32
++ #define ZX279133_FAST_IKEY_SIZE		16
++@@ -773,6 +795,10 @@ static void zx279133_fast_response_build(u8 *fast,
++ 		put_unaligned(ntohs(xlate->dst_port), (u16 *)(fast + 14));
++ 		fast[30] |= BIT(2);
++ 	}
+++	if (spec->nat_users & ZX279133_WANID_USER_SNAT)
+++		zwrt_fast_xor(fast, zwrt_fx_up);
+++	else
+++		zwrt_fast_xor(fast, zwrt_fx_dn);
++ }
++ 
++ static void zx279133_fast_multi_table_build(u32 *table, const u8 *fast,
