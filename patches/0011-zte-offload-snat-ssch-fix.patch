@@ -1,0 +1,76 @@
+diff --git a/target/linux/zte/patches-7.3/744-zte-offload-snat-ssch-fix.patch b/target/linux/zte/patches-7.3/744-zte-offload-snat-ssch-fix.patch
+new file mode 100644
+--- /dev/null
++++ b/target/linux/zte/patches-7.3/744-zte-offload-snat-ssch-fix.patch
+@@ -0,0 +1,71 @@
++From: ZWRT G7615 V1 <noreply@local>
++Subject: [PATCH] net: zx279133: offload: set flow response byte 31 bit 0 on upstream NAT flows out an Ethernet WAN port
++
++With hardware flow offload on, every NATed TCP connection stalls once its
++hardware flows are installed: the LAN client's ACKs never reach the server, so
++the server retransmits seq 1 with exponential backoff and a download dies at
++its initial window (capture on the LAN port; software-only offload is fine).
++
++Bisected at runtime by XORing each bit of the 32-byte upstream flow response:
++only byte 31 bit 0 makes the flow forward correctly.  After it, HTTPS, 2 MB
++download/upload and parallel 4 MB downloads all work with hardware offload on.
++Applied to SNAT flows on a multi-port board whose egress is the SSCH (Ethernet)
++path, i.e. exactly where the WAN is an Ethernet port.
++
++Also adds zwrt_fx_up / zwrt_fx_dn ("idx=val,..." hex): XOR bytes of the response of
++new upstream/downstream flows, for runtime bisecting.
++
++diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
++index 60175b7..a64af07 100644
++--- a/drivers/net/ethernet/zte/zx279133-offload.c
+++++ b/drivers/net/ethernet/zte/zx279133-offload.c
++@@ -130,6 +130,28 @@ static unsigned int police_burst_unit = 1;
++ module_param(police_burst_unit, uint, 0444);
++ MODULE_PARM_DESC(police_burst_unit, "Experimental bytes per CBS token (hypothesis)");
++ 
+++/* Debug: XOR bytes of the 32-byte flow response, "idx=val,idx=val" (hex). */
+++static char zwrt_fx_up[64];
+++module_param_string(zwrt_fx_up, zwrt_fx_up, sizeof(zwrt_fx_up), 0644);
+++static char zwrt_fx_dn[64];
+++module_param_string(zwrt_fx_dn, zwrt_fx_dn, sizeof(zwrt_fx_dn), 0644);
+++
+++static void zwrt_fast_xor(u8 *fast, const char *s)
+++{
+++	unsigned int idx, val;
+++	int n;
+++
+++	while (*s) {
+++		if (sscanf(s, "%x=%x%n", &idx, &val, &n) != 2)
+++			break;
+++		if (idx < 32)
+++			fast[idx] ^= val;
+++		s += n;
+++		while (*s == ',' || *s == ' ')
+++			s++;
+++	}
+++}
+++
++ #define ZX279133_FAST_KEY_SIZE		16
++ #define ZX279133_FAST_DATA_SIZE		32
++ #define ZX279133_FAST_IKEY_SIZE		16
++@@ -773,6 +795,20 @@ static void zx279133_fast_response_build(u8 *fast,
++ 		put_unaligned(ntohs(xlate->dst_port), (u16 *)(fast + 14));
++ 		fast[30] |= BIT(2);
++ 	}
+++	/*
+++	 * Upstream NAT flows leaving through an Ethernet WAN port (the SSCH
+++	 * path, wan_mode bit above) need bit 0 of response byte 31: without it
+++	 * the NPU forwards the LAN client's packets but the peer never sees
+++	 * them (every ACK is lost, so a hardware-offloaded TCP download dies at
+++	 * the server's initial window).  Found by bit-scanning the response.
+++	 */
+++	if (spec->multi_port && (spec->nat_users & ZX279133_WANID_USER_SNAT) &&
+++	    (spec->egress != ZX279133_FLOW_PORT_WAN || spec->wan_egress_ssch))
+++		fast[31] |= BIT(0);
+++	if (spec->nat_users & ZX279133_WANID_USER_SNAT)
+++		zwrt_fast_xor(fast, zwrt_fx_up);
+++	else
+++		zwrt_fast_xor(fast, zwrt_fx_dn);
++ }
++ 
++ static void zx279133_fast_multi_table_build(u32 *table, const u8 *fast,
