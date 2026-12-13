@@ -1,0 +1,66 @@
+diff --git a/target/linux/zte/patches-7.3/743-zte-np-wan-port-debug-stat.patch b/target/linux/zte/patches-7.3/743-zte-np-wan-port-debug-stat.patch
+new file mode 100644
+--- /dev/null
++++ b/target/linux/zte/patches-7.3/743-zte-np-wan-port-debug-stat.patch
+@@ -0,0 +1,61 @@
++From: ZWRT G7615 V1 <noreply@local>
++Subject: [PATCH] net: zx279133: np: set debug_stat (SPA attr19 bit 15) on every WAN-role port (fixes forwarded TCP payload loss)
++
++With a port in the WAN role, every forwarded TCP connection stalls after the
++handshake: SYN/SYN-ACK/FIN pass but the WAN->LAN payload segments never leave
++the NPU (the LAN client sees only the FIN, SACK {158:159}), with software as
++well as hardware flow offload.  ICMP and UDP are unaffected.
++
++Bisected at runtime on the router, with WAN on PPU port 6 (lan1) and on PPU
++port 2 (lan2): writing SPA word 19 of the ingress WAN port as 0x148e8000
++instead of 0x148e0000 fixes it, and reverting it breaks it again.  Setting the
++bit on another port, or only in the MF ERAM mirror, does not help.  Bit 15 of
++SPA attr 0x47 is the per-port debug_stat enable (OEM mf_port_debug_stat_set()).
++
++zx279133_direct_port_mode_write() decides the WAN/LAN attr19 for all direct
++ports, so the bit is added there; port 6's boot-time WAN attr19 gets it too.
++
++Must stay numbered after every patch touching zx279133-np.c (729).
++
++diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
++index 6234695..11a7a10 100644
++--- a/drivers/net/ethernet/zte/zx279133-np.c
+++++ b/drivers/net/ethernet/zte/zx279133-np.c
++@@ -2376,6 +2376,17 @@ static int zx279133_mf_port_startpc_copy(struct zx279133_eth *eth,
++ #define ZX279133_LAN_INGRESS_PPU_PORT	0
++ #define ZX279133_LAN_PPU_PORT		5
++ #define ZX279133_WAN_PPU_PORT		6
+++
+++/*
+++ * SPA attr 0x47 (word 19) bit 15 is the per-port debug_stat enable (OEM
+++ * mf_port_debug_stat_set()).  It must be set on every port in the WAN role:
+++ * with it clear, the WAN->LAN payload segments of a forwarded TCP connection
+++ * are silently dropped by the NPU after the handshake (SYN/SYN-ACK/FIN pass,
+++ * ICMP/UDP are fine), with software as well as hardware flow offload.
+++ * Bisected at runtime on PPU ports 6 and 2: only this bit of the ingress WAN
+++ * port's SPA word 19 matters (not the MF ERAM mirror, not other ports).
+++ */
+++#define ZX279133_PORT_ATTR19_DEBUG_STAT	BIT(15)
++ #define ZX279133_LAN_COMPANION_PORT	10
++ /* PC 10 uses the transport VID of a LAN port as its logical PPU port. */
++ #define ZX279133_LAN_VPORT_FIRST	ZX279133_LAN_TRANSPORT_VID_MIN
++@@ -2903,7 +2914,8 @@ static int zx279133_direct_port_mode_write(struct zx279133_eth *eth,
++ {
++ 	u32 table[ZX279133_PRO_BLOCKS_PER_PORT][ZX279133_SMMU0_WORDS];
++ 	bool comp_phys = eth->zx201_tagging && hw_port == eth->primary_hw_port;
++-	u32 attr19 = wan ? 0x148e0000U : 0x148c0000U;
+++	u32 attr19 = wan ? (0x148e0000U | ZX279133_PORT_ATTR19_DEBUG_STAT) :
+++			  0x148c0000U;
++ 	u32 attr19_phys = comp_phys ? (attr19 | BIT(13)) : attr19;
++ 	u32 mf_entry[ZX279133_SMMU0_WORDS] = {
++ 		0, 0x0e014400, 0x000001f1, attr19_phys,
++@@ -3541,7 +3553,8 @@ int zx279133_wan_port_bringup(struct zx279133_eth *eth)
++ 	ret = zx279133_spa_indirect_write(eth, 6, 18, 0x000001f1);
++ 	if (ret)
++ 		return ret;
++-	ret = zx279133_spa_indirect_write(eth, 6, 19, 0x148e0000);
+++	ret = zx279133_spa_indirect_write(eth, 6, 19,
+++					  0x148e0000 | ZX279133_PORT_ATTR19_DEBUG_STAT);
++ 	if (ret)
++ 		return ret;
++ 	{
