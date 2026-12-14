@@ -118,3 +118,18 @@ echo "$A -> $B"   # 判定:bytes=1000000 且 rx 增量远小于 ~700、tx 增量
 - So ZWRT's `lan_up` setup for hw_port 6 has no effect, and the experiments that varied it (R2) were all invalid.
 - Open possibilities: (a) lan_up is unsupported on the ZX279132 variant (an ONT with PON uplink), so Ethernet-WAN HW NAT is not supported by this silicon; (b) a prerequisite (unlock/enable bit elsewhere) is missing.
 - Not solved. Next: R3 (egress-port scan via `zwrt_fx_up="14=<v^6>"`), R4–R7; if none works, fall back to software offload for Ethernet-WAN NAT flows.
+
+## 6. More OEM reading + tests (egress-port scan, byte31/byte27)
+
+OEM `np.ko` re-read (corrects the earlier "droprule" reading):
+- `zte_api_fast_l3_session_add` sets the session flag `in[0x18]=1` when session gemport (`+0x9c`) is `0xff` or `0xfe`, i.e. the flow egresses through an **Ethernet** device, and copies that gemport byte to `in[0xa8]`.
+- `fast_hashinfo_set` copies `in[0x18]&3` into response byte 31 bits[1:0]. So **byte31 low2 = 1 is the OEM's normal marker for an Ethernet-egress upstream flow**, not a "TCP drop rule" by itself. If `in[0xa8]==0xfe && in[0x18]==1`, byte 27 bits[7:5] = 6 (0xC0).
+- OEM Ethernet-uplink flows additionally need global `lan_up_en`/`lan_up_port` (reg 0x19000010), which cannot be written on this unit (section 5).
+
+Tests (strict criteria: complete AND CPU not seeing every packet):
+- Upstream `fast[20]` (egress port) = 1,2,3,4: still stalls, HW counters rise. 5,7: flow never hits. 6 (baseline) stalls. => egress port value is not the cause.
+- `fast[31]=1` with `fast[27]` in {0x40,0x80,0xC0,0xE0}: downloads complete, but up HW counter does not rise.
+- Per-interface counters for a 2.5 MB download with `fast[31]=1`: lan1 rx+1850, lan1 tx+1471, lan4 tx+1850 -> every data packet and most ACKs go through the CPU. Not hardware-accelerated.
+- NOTE: lan1 rx_packets always counts inbound frames, so "lan1 rx ≈ bytes/1448" says nothing about offload; use lan1 tx (ACKs) and lan4 tx instead.
+
+Hypothesis (unproven): Ethernet-egress flows only hit in HW when lan_up is enabled; the register ignores our writes, so the up flow is wrongly handled and ACKs are lost. Next options: find what gates writes to 0x19000010, or fall back to software offload for Ethernet-WAN NAT flows.
