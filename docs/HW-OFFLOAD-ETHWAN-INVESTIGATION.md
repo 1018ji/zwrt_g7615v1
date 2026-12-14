@@ -111,7 +111,11 @@ echo "$A -> $B"   # 判定:bytes=1000000 且 rx 增量远小于 ~700、tx 增量
 - 经路由转发的 TCP 数据段丢失:WAN 角色端口的 SPA attr19 要置 bit 15(debug_stat)(`main` 和 debug 分支都有)。
   这和本文的硬件流问题**不是同一个**:它解决的是软件转发路径下的丢包。
 
-## 5. On-device update: GLB reg 0x19000010 (lan_up) is not writable
+## 5. (RETRACTED) "GLB reg 0x19000010 is not writable" was a tooling error
+
+> **Retraction:** `zwrt_poke r/w` accesses the PPS block (`eth->pps_base`, 0x18000000), not NPPT (`eth->base`, 0x19000000). All readings/writes below hit PPS 0x18000010. lan_up (NPPT 0x19000010) has NOT been read or written yet. The conclusion "unsupported/unwritable" is unfounded. Patch 0012 adds `n`/`N` ops for the NPPT block; redo R1/R2 with them.
+
+### (original, invalid) text
 
 - OEM `nppt_base` is defined in `plat_132.ko` and is the DT `nppt` aperture (0x19000000), the same as ZWRT `eth->base`. OEM `lan_up` programming therefore targets the same register (idx 4 -> 0x10).
 - Runtime test (`zwrt_poke "w 10 <v>"`, waiting >1 s between ops to respect the rate limit): written `0x10f`, `0x10e`, `0xe`, `0xa`, `0x8`, `0x0`, `0x3` all read back `0x2`. The register ignores these writes on this SoC (ZX279132) and in this state.
