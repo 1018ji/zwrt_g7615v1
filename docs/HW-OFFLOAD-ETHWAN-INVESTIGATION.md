@@ -110,3 +110,11 @@ echo "$A -> $B"   # 判定:bytes=1000000 且 rx 增量远小于 ~700、tx 增量
 - 开 WOE 时 `__ieee80211_subif_start_xmit` oops:WOE 出口改为直接调用 `ndo_start_xmit`(`main` 和 debug 分支都有)。
 - 经路由转发的 TCP 数据段丢失:WAN 角色端口的 SPA attr19 要置 bit 15(debug_stat)(`main` 和 debug 分支都有)。
   这和本文的硬件流问题**不是同一个**:它解决的是软件转发路径下的丢包。
+
+## 5. On-device update: GLB reg 0x19000010 (lan_up) is not writable
+
+- OEM `nppt_base` is defined in `plat_132.ko` and is the DT `nppt` aperture (0x19000000), the same as ZWRT `eth->base`. OEM `lan_up` programming therefore targets the same register (idx 4 -> 0x10).
+- Runtime test (`zwrt_poke "w 10 <v>"`, waiting >1 s between ops to respect the rate limit): written `0x10f`, `0x10e`, `0xe`, `0xa`, `0x8`, `0x0`, `0x3` all read back `0x2`. The register ignores these writes on this SoC (ZX279132) and in this state.
+- So ZWRT's `lan_up` setup for hw_port 6 has no effect, and the experiments that varied it (R2) were all invalid.
+- Open possibilities: (a) lan_up is unsupported on the ZX279132 variant (an ONT with PON uplink), so Ethernet-WAN HW NAT is not supported by this silicon; (b) a prerequisite (unlock/enable bit elsewhere) is missing.
+- Not solved. Next: R3 (egress-port scan via `zwrt_fx_up="14=<v^6>"`), R4–R7; if none works, fall back to software offload for Ethernet-WAN NAT flows.
