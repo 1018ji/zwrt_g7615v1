@@ -1,0 +1,88 @@
+diff --git a/target/linux/zte/patches-7.3/802-zte-tx-mc-descriptor-flag.patch b/target/linux/zte/patches-7.3/802-zte-tx-mc-descriptor-flag.patch
+new file mode 100644
+--- /dev/null
++++ b/target/linux/zte/patches-7.3/802-zte-tx-mc-descriptor-flag.patch
+@@ -0,0 +1,83 @@
++From: ZWRT G7615 V1 <noreply@local>
++Subject: [PATCH] net: zx279133: set TX descriptor metadata[4] bit 26 on multicast/broadcast frames
++
++The NPU silently drops every CPU-originated frame whose destination MAC has the
++multicast bit (ARP broadcast, IPv6 ND, mDNS, ...) unless bit 26 of IDM TX
++descriptor metadata[4] is set.  Unicast frames are unaffected.  Found by
++flipping every descriptor bit on a multicast frame and comparing
++cpu_tx_packets with xmac_tx_frames; reproducible with the bit toggled on/off.
++
++Without this a bridged LAN host can never be resolved by ARP from the router
++side, so e.g. a WiFi client cannot ping a wired host.
++
++zwrt_tx_mc_flag (default 1) controls the fix; zwrt_tx_mc_{len,m0..m5}
++(default 0) are runtime descriptor XOR knobs for further experiments.
++
++Must stay numbered after every patch touching zx279133-netdev.c (730).
++
++diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
++index 8aa788e..af6f0da 100644
++--- a/drivers/net/ethernet/zte/zx279133-netdev.c
+++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
++@@ -28,6 +28,42 @@
++ #include "zx279133.h"
++ #include "zx279133-lan.h"
++ 
+++/*
+++ * The NPU silently drops every CPU-originated frame whose destination MAC has
+++ * the multicast bit (ARP broadcast, IPv6 ND, mDNS, ...) unless bit 26 of TX
+++ * descriptor metadata[4] is set (found by flipping every descriptor bit and
+++ * watching cpu_tx_packets vs xmac_tx_frames; unicast frames are unaffected).
+++ * Without it a LAN host can never be resolved by ARP from the router side or
+++ * through the bridge.  zwrt_tx_mc_flag=0 restores the old behaviour.
+++ */
+++#define ZX279133_IDM_TX_META4_MCAST	BIT(26)
+++
+++static bool zwrt_tx_mc_flag = true;
+++module_param(zwrt_tx_mc_flag, bool, 0644);
+++MODULE_PARM_DESC(zwrt_tx_mc_flag,
+++		 "set TX descriptor metadata[4] bit 26 on CPU multicast/broadcast frames (default on)");
+++
+++/*
+++ * zwrt-dbg experiment (runtime, default 0 = no change): XOR these values into
+++ * the TX descriptor of CPU frames whose destination MAC has the multicast bit
+++ * (broadcast included), to look for further descriptor flags.
+++ *   echo 0x... > /sys/module/npu/parameters/zwrt_tx_mc_{len,m0,m1,m2,m3,m4,m5}
+++ */
+++static unsigned int zwrt_tx_mc_len;
+++static unsigned int zwrt_tx_mc_m0;
+++static unsigned int zwrt_tx_mc_m1;
+++static unsigned int zwrt_tx_mc_m2;
+++static unsigned int zwrt_tx_mc_m3;
+++static unsigned int zwrt_tx_mc_m4;
+++static unsigned int zwrt_tx_mc_m5;
+++module_param(zwrt_tx_mc_len, uint, 0644);
+++module_param(zwrt_tx_mc_m0, uint, 0644);
+++module_param(zwrt_tx_mc_m1, uint, 0644);
+++module_param(zwrt_tx_mc_m2, uint, 0644);
+++module_param(zwrt_tx_mc_m3, uint, 0644);
+++module_param(zwrt_tx_mc_m4, uint, 0644);
+++module_param(zwrt_tx_mc_m5, uint, 0644);
+++
++ static bool companion_miniolt_netdev;
++ module_param(companion_miniolt_netdev, bool, 0444);
++ MODULE_PARM_DESC(companion_miniolt_netdev,
++@@ -709,6 +745,18 @@ netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
++ 			desc->metadata[4] = cpu_to_le32(0x08000000U |
++ 							((u32)(qid & 0x7U) << 16));
++ 	}
+++	if (!is_pon_tx && skb->len >= ETH_ALEN &&
+++	    is_multicast_ether_addr(skb->data)) {
+++		if (READ_ONCE(zwrt_tx_mc_flag))
+++			desc->metadata[4] |= cpu_to_le32(ZX279133_IDM_TX_META4_MCAST);
+++		desc->length_flags ^= cpu_to_le32(zwrt_tx_mc_len);
+++		desc->metadata[0] ^= cpu_to_le32(zwrt_tx_mc_m0);
+++		desc->metadata[1] ^= cpu_to_le32(zwrt_tx_mc_m1);
+++		desc->metadata[2] ^= cpu_to_le32(zwrt_tx_mc_m2);
+++		desc->metadata[3] ^= cpu_to_le32(zwrt_tx_mc_m3);
+++		desc->metadata[4] ^= cpu_to_le32(zwrt_tx_mc_m4);
+++		desc->metadata[5] ^= cpu_to_le32(zwrt_tx_mc_m5);
+++	}
++ 	slot->skb = skb;
++ 	slot->ndev = ndev;
++ 	slot->dma = dma;

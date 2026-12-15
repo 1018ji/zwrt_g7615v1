@@ -1,0 +1,51 @@
+diff --git a/target/linux/zte/base-files/etc/sysctl.d/99-zwrt-debug.conf b/target/linux/zte/base-files/etc/sysctl.d/99-zwrt-debug.conf
+new file mode 100644
+--- /dev/null
++++ b/target/linux/zte/base-files/etc/sysctl.d/99-zwrt-debug.conf
+@@ -0,0 +1,6 @@
++# ZWRT WOE debugging image: print everything on the serial console and stop
++# (do not reboot) on an oops so the full trace stays on screen.
++kernel.printk = 8 4 1 7
++kernel.panic_on_oops = 1
++kernel.panic = 0
++kernel.sysrq = 1
+diff --git a/target/linux/zte/base-files/usr/sbin/zwrt-dbg b/target/linux/zte/base-files/usr/sbin/zwrt-dbg
+new file mode 100755
+--- /dev/null
++++ b/target/linux/zte/base-files/usr/sbin/zwrt-dbg
+@@ -0,0 +1,35 @@
++#!/bin/sh
++# Toggle ZWRT WiFi/WOE debug logging: zwrt-dbg on|off|status
++P="/sys/module/npu/parameters /sys/module/mt7915e/parameters"
++
++set_all() {
++	for d in $P; do
++		if [ -w "$d/zwrt_dbg" ]; then
++			echo "$1" > "$d/zwrt_dbg" && echo "$d/zwrt_dbg = $1"
++		else
++			echo "skip: $d/zwrt_dbg not present (module not loaded or not a debug build)"
++		fi
++	done
++}
++
++case "$1" in
++on)
++	echo 8 > /proc/sys/kernel/printk
++	set_all 1
++	;;
++off)
++	set_all 0
++	;;
++status)
++	for d in $P; do
++		for f in zwrt_dbg zwrt_dbg_mask zwrt_dbg_period_ms zwrt_dbg_slab_low; do
++			[ -r "$d/$f" ] && echo "$d/$f = $(cat "$d/$f")"
++		done
++	done
++	cat /proc/sys/kernel/printk
++	;;
++*)
++	echo "usage: $0 on|off|status" >&2
++	exit 1
++	;;
++esac
